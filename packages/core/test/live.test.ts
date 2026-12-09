@@ -147,6 +147,24 @@ describe("live network", () => {
   );
 
   test.skipIf(!runs("instagram"))(
+    "age-restricted instagram reels resolve and download via fallback",
+    async () => {
+      for (const url of [
+        "https://www.instagram.com/p/Dd6GlX7MYad/",
+        "https://www.instagram.com/reel/DfA0vUzRrxS/?fqnt=MXRqb205OHR5NG1zaA==",
+      ]) {
+        const result = await postfetch(url);
+        expect(result.platform).toBe("instagram");
+        expect(result.items[0]?.kind).toBe("video");
+        expect(result.items[0]?.mime).toBe("video/mp4");
+        const bytes = new Uint8Array(await (await download(result.items[0]!)).arrayBuffer());
+        expect(String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7])).toBe("ftyp");
+      }
+    },
+    60_000,
+  );
+
+  test.skipIf(!runs("instagram"))(
     "instagram rotating fingerprints are not all blocked",
     async () => {
       let videos = 0;

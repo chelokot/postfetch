@@ -403,4 +403,29 @@ describe("threads resolver", () => {
       extra: { isReply: true, replyToId: "12345" },
     });
   });
+
+  test("recovers login-gated Threads links via snapthreads and clipto fallbacks", async () => {
+    const snapFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.startsWith("https://snapthreads.net/api/download")) {
+        return Response.json({ medias: [{ type: "video", url: "https://cdn.test/threads.mp4" }] });
+      }
+      return redirectResponse("https://www.threads.com/login");
+    }) as typeof globalThis.fetch;
+
+    const snapResult = await postfetch("https://www.threads.com/share/LOGIN", { fetch: snapFetch });
+    expect(snapResult.items).toEqual([expect.objectContaining({ kind: "video", url: "https://cdn.test/threads.mp4" })]);
+
+    const cliptoFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.startsWith("https://snapthreads.net/")) return new Response("", { status: 500 });
+      if (url === "https://www.clipto.com/api/youtube") {
+        return Response.json({ success: true, medias: [{ type: "image", url: "https://cdn.test/threads.jpg" }] });
+      }
+      return redirectResponse("https://www.threads.com/login");
+    }) as typeof globalThis.fetch;
+
+    const cliptoResult = await postfetch("https://www.threads.com/share/LOGIN", { fetch: cliptoFetch });
+    expect(cliptoResult.items).toEqual([expect.objectContaining({ kind: "image", url: "https://cdn.test/threads.jpg" })]);
+  });
 });

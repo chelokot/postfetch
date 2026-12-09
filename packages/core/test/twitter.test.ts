@@ -341,3 +341,71 @@ describe("twitter display text", () => {
     expect(metadata.extra?.parentTweet?.metadata.text).toBe("a < b > c & d");
   });
 });
+
+describe("twitter tombstone fallback", () => {
+  test("recovers age-restricted tweets via FxTwitter with quoted media ownership", async () => {
+    const injectedFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("cdn.syndication.twimg.com")) {
+        return Response.json({ __typename: "TweetTombstone" });
+      }
+      if (url === "https://api.fxtwitter.com/status/100") {
+        return Response.json({
+          code: 200,
+          tweet: {
+            id: "100",
+            text: "Sensitive video",
+            possibly_sensitive: true,
+            created_timestamp: 1700000000,
+            likes: 12,
+            author: { screen_name: "outer", name: "Outer" },
+            media: {
+              all: [{
+                type: "video",
+                variants: [
+                  { content_type: "video/mp4", bitrate: 500000, url: "https://video.twimg.com/low.mp4" },
+                  { content_type: "video/mp4", bitrate: 2000000, url: "https://video.twimg.com/high.mp4" },
+                ],
+              }],
+            },
+            quote: {
+              id: "90",
+              text: "Quoted",
+              author: { screen_name: "quoted", name: "Quoted" },
+              media: { all: [{ type: "photo", url: "https://pbs.twimg.com/quoted.jpg" }] },
+            },
+          },
+        });
+      }
+      return new Response("", { status: 404 });
+    }) as typeof fetch;
+
+    const result = await postfetch("https://x.com/outer/status/100", { fetch: injectedFetch });
+    expect(result.items).toEqual([
+      expect.objectContaining({ id: "100", kind: "video", url: "https://video.twimg.com/high.mp4" }),
+      expect.objectContaining({ id: "90", kind: "image", url: "https://pbs.twimg.com/quoted.jpg?name=orig" }),
+    ]);
+    expect(result.metadata).toMatchObject({ text: "Sensitive video", nsfw: true, author: { handle: "outer" } });
+  });
+
+  test("falls back to VxTwitter when FxTwitter returns 404", async () => {
+    const injectedFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("cdn.syndication.twimg.com")) return Response.json({ __typename: "TweetTombstone" });
+      if (url === "https://api.fxtwitter.com/status/200") return new Response("", { status: 404 });
+      if (url === "https://api.vxtwitter.com/Twitter/status/200") {
+        return Response.json({
+          tweetID: "200",
+          text: "Vx post",
+          user_screen_name: "vx",
+          media_extended: [{ type: "image", url: "https://pbs.twimg.com/vx.jpg" }],
+        });
+      }
+      return new Response("", { status: 404 });
+    }) as typeof fetch;
+
+    const result = await postfetch("https://x.com/vx/status/200", { fetch: injectedFetch });
+    expect(result.items).toEqual([expect.objectContaining({ kind: "image", url: "https://pbs.twimg.com/vx.jpg?name=orig" })]);
+    expect(result.metadata?.author?.handle).toBe("vx");
+  });
+});

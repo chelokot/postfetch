@@ -29,9 +29,13 @@ export async function resolveTwitter(input: ResolveContext): Promise<PostfetchRe
   if (!id) {
     throw new Error("Tweet id not found");
   }
-  const tweet = await syndication(input.net, id);
+  let tweet = await syndication(input.net, id);
   if (string(tweet.__typename) === "TweetTombstone") {
-    throw new Error("Tweet is unavailable or age-restricted");
+    const recovered = await tombstoneFallback(input.net, id);
+    if (!recovered) {
+      throw new Error("Tweet is unavailable or age-restricted");
+    }
+    tweet = recovered;
   }
   await expandTwitterText(input.net, tweet, id);
   await Promise.all(twitterTweets(tweet, id, true).map(({ id, tweet }) => translateTwitterText(input, tweet, id)));
@@ -248,6 +252,146 @@ function syndicationToken(id: string): string {
   return ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, "");
 }
 
+function isHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function normalizeFxMedia(tweet: Json): Json[] {
+  const media = object(tweet.media) ? tweet.media : null;
+  if (!media) return [];
+  const all = Array.isArray(media.all)
+    ? media.all
+    : [...(Array.isArray(media.videos) ? media.videos : []), ...(Array.isArray(media.photos) ? media.photos : [])];
+  const details: Json[] = [];
+  for (const entry of all.filter(object)) {
+    const type = string(entry.type);
+    if (type === "video" || type === "gif") {
+      const rawVariants = Array.isArray(entry.variants) ? entry.variants.filter(object) : [];
+      const variants = rawVariants
+        .map((variant) => {
+          const url = string(variant.url);
+          if (!url || !isHttpUrl(url)) return null;
+          return {
+            bitrate: count(variant.bitrate) ?? 0,
+            content_type: string(variant.content_type) ?? "video/mp4",
+            url,
+          };
+        })
+        .filter((variant): variant is NonNullable<typeof variant> => variant !== null);
+      const fallbackUrl = string(entry.url);
+      if (variants.length === 0 && fallbackUrl && isHttpUrl(fallbackUrl)) {
+        variants.push({ bitrate: 0, content_type: "video/mp4", url: fallbackUrl });
+      }
+      if (variants.length > 0) {
+        details.push({ type: type === "gif" ? "animated_gif" : "video", video_info: { variants } });
+      }
+    } else if (type === "photo") {
+      const url = string(entry.url);
+      if (url && isHttpUrl(url)) {
+        details.push({ type: "photo", media_url_https: url });
+      }
+    }
+  }
+  return details;
+}
+
+function normalizeFxTweet(tweet: Json): Json {
+  const authorObj = object(tweet.author) ? tweet.author : null;
+  const quote = object(tweet.quote) ? tweet.quote : null;
+  const rawText = object(tweet.raw_text) ? string(tweet.raw_text.text) : null;
+  const text = rawText ?? string(tweet.text);
+  const createdEpoch = count(tweet.created_timestamp);
+  return {
+    id_str: string(tweet.id),
+    full_text: text,
+    lang: string(tweet.lang),
+    created_at: createdEpoch !== undefined ? new Date(createdEpoch * 1000).toISOString() : string(tweet.created_at),
+    favorite_count: count(tweet.likes),
+    conversation_count: count(tweet.replies),
+    retweet_count: count(tweet.retweets),
+    view_count: count(tweet.views),
+    possibly_sensitive: bool(tweet.possibly_sensitive),
+    in_reply_to_status_id_str: string(tweet.replying_to_status),
+    user: authorObj
+      ? {
+          screen_name: string(authorObj.screen_name),
+          name: string(authorObj.name),
+        }
+      : undefined,
+    mediaDetails: normalizeFxMedia(tweet),
+    ...(quote && string(quote.id) ? { quoted_tweet: normalizeFxTweet(quote) } : {}),
+  };
+}
+
+function normalizeVxTweet(tweet: Json): Json {
+  const mediaList = Array.isArray(tweet.media_extended) ? tweet.media_extended.filter(object) : [];
+  const mediaDetails: Json[] = [];
+  for (const entry of mediaList) {
+    const url = string(entry.url);
+    if (!url || !isHttpUrl(url)) continue;
+    const type = string(entry.type);
+    if (type === "video" || type === "gif") {
+      mediaDetails.push({
+        type: type === "gif" ? "animated_gif" : "video",
+        video_info: { variants: [{ bitrate: 0, content_type: "video/mp4", url }] },
+      });
+    } else {
+      mediaDetails.push({ type: "photo", media_url_https: url });
+    }
+  }
+  const qrt = object(tweet.qrt) ? tweet.qrt : null;
+  const createdEpoch = count(tweet.date_epoch);
+  return {
+    id_str: string(tweet.tweetID),
+    full_text: string(tweet.text),
+    lang: string(tweet.lang),
+    created_at: createdEpoch !== undefined ? new Date(createdEpoch * 1000).toISOString() : string(tweet.date),
+    favorite_count: count(tweet.likes),
+    conversation_count: count(tweet.replies),
+    retweet_count: count(tweet.retweets),
+    possibly_sensitive: bool(tweet.possibly_sensitive),
+    in_reply_to_status_id_str: string(tweet.replyingToID),
+    user: string(tweet.user_screen_name) || string(tweet.user_name)
+      ? {
+          screen_name: string(tweet.user_screen_name),
+          name: string(tweet.user_name),
+        }
+      : undefined,
+    mediaDetails,
+    ...(qrt && string(qrt.tweetID) ? { quoted_tweet: normalizeVxTweet(qrt) } : {}),
+  };
+}
+
+async function tombstoneFallback(net: Net, id: string): Promise<Json | null> {
+  const headers = { accept: "application/json", "user-agent": browserUserAgent() };
+  const fx = await net(`https://api.fxtwitter.com/status/${encodeURIComponent(id)}`, { headers }, 1).catch(() => null);
+  if (fx?.ok) {
+    const payload: unknown = await fx.json().catch(() => null);
+    if (object(payload) && payload.code === 200 && object(payload.tweet)) {
+      const normalized = normalizeFxTweet(payload.tweet);
+      if ((Array.isArray(normalized.mediaDetails) && normalized.mediaDetails.length > 0) || string(normalized.full_text)) {
+        return normalized;
+      }
+    }
+  }
+  const vx = await net(`https://api.vxtwitter.com/Twitter/status/${encodeURIComponent(id)}`, { headers }, 1).catch(() => null);
+  if (vx?.ok) {
+    const payload: unknown = await vx.json().catch(() => null);
+    if (object(payload) && string(payload.tweetID)) {
+      const normalized = normalizeVxTweet(payload);
+      if ((Array.isArray(normalized.mediaDetails) && normalized.mediaDetails.length > 0) || string(normalized.full_text)) {
+        return normalized;
+      }
+    }
+  }
+  return null;
+}
+
 function twitterCandidates(entry: Json, id: string, index: number): TwitterCandidate[] {
   const headers = { "user-agent": browserUserAgent() };
   const type = string(entry.type);
@@ -259,7 +403,7 @@ function twitterCandidates(entry: Json, id: string, index: number): TwitterCandi
   }
   const photo = string(entry.media_url_https);
   return photo
-    ? [{ bitrate: 0, item: { filename: filename(`twitter_${id}_${index}.jpg`), headers, id, kind: "image", mime: "image/jpeg", platform: "twitter", url: `${photo}?name=orig` } }]
+    ? [{ bitrate: 0, item: { filename: filename(`twitter_${id}_${index}.jpg`), headers, id, kind: "image", mime: "image/jpeg", platform: "twitter", url: photo.includes("?") ? photo : `${photo}?name=orig` } }]
     : [];
 }
 

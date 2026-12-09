@@ -301,3 +301,45 @@ describe("instagram photo soundtracks", () => {
     expect(requests).toHaveLength(1);
   });
 });
+
+describe("instagram restricted fallback", () => {
+  function fakeJwt(payload: object): string {
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    return `${encode({ alg: "HS256" })}.${encode(payload)}.sig`;
+  }
+
+  test("recovers age-restricted reels via downloadgram and reads crawler OG metadata", async () => {
+    const code = "Dd6GlX7MYad";
+    const videoToken = fakeJwt({ filename: "downloadgram.org_clip.mp4", url: "https://cdn.test/age.mp4" });
+    const badToken = fakeJwt({ filename: "bad.jpg", url: "javascript:alert(1)" });
+    const injectedFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const ua = new Headers(init?.headers).get("user-agent") ?? "";
+      if (url === "https://api.downloadgram.org/media") {
+        return new Response(
+          `innerHTML='<a href=\\x22https://cdn.downloadgram.org/?token=${videoToken}\\x22></a>` +
+            `<a href=\\x22https://cdn.downloadgram.org/?token=${badToken}\\x22></a>'`,
+        );
+      }
+      if (ua.includes("TelegramBot")) {
+        return new Response(
+          `<meta property="og:url" content="https://www.instagram.com/alice/reel/${code}/" />` +
+            `<meta property="og:title" content="Alice on Instagram: &quot;Hello &amp; hi&quot;" />`,
+        );
+      }
+      if (url === `https://www.instagram.com/p/${code}/`) {
+        return new Response(`<script type="application/json">${JSON.stringify({
+          media: { code, gating_ruling: { gating_type: 3, title: "Age-restricted content" } },
+        })}</script>`);
+      }
+      if (url.startsWith("https://i.instagram.com/api/v1/oembed/")) {
+        return Response.json({ message: "geoblock_required", blocks_logging_data: "MIN_AGE_ACCOUNT" }, { status: 400 });
+      }
+      return new Response("", { status: 404 });
+    }) as typeof fetch;
+
+    const result = await postfetch(`https://www.instagram.com/reel/${code}/`, { fetch: injectedFetch });
+    expect(result.items).toEqual([expect.objectContaining({ kind: "video", url: "https://cdn.test/age.mp4" })]);
+    expect(result.metadata).toEqual({ text: "Hello & hi", author: { handle: "alice", name: "Alice" } });
+  });
+});

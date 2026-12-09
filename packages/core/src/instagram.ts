@@ -57,7 +57,17 @@ function embedHeaders(): Record<string, string> {
 }
 
 export async function resolveInstagram(input: ResolveContext): Promise<PostfetchResult> {
-  const resolvedUrl = await resolveShareUrl(input.net, input.url);
+  let resolvedUrl: string;
+  try {
+    resolvedUrl = await resolveShareUrl(input.net, input.url);
+  } catch (error) {
+    if (error instanceof PostfetchError && error.reason === "loginRequired") {
+      const shareId = asUrl(input.url).pathname.split("/").filter(Boolean).at(-1) ?? "post";
+      const fallback = await downloadgramFallback(input.net, input.url, shareId);
+      if (fallback) return fallback;
+    }
+    throw error;
+  }
   const code = shortcode(resolvedUrl);
   const videoRequired = /\/(?:reel|reels|tv)\//.test(asUrl(resolvedUrl).pathname);
   const page = await pageMedia(input.net, code, input.preferredWidth);
@@ -78,7 +88,12 @@ export async function resolveInstagram(input: ResolveContext): Promise<Postfetch
     }
   }
   if (!media) {
-    throw await instagramUnavailable(input.net, code, page.reason);
+    const unavailable = await instagramUnavailable(input.net, code, page.reason);
+    if (unavailable.reason === "ageRestricted" || unavailable.reason === "loginRequired") {
+      const fallback = await downloadgramFallback(input.net, resolvedUrl, code);
+      if (fallback) return fallback;
+    }
+    throw unavailable;
   }
   const items = mediaItems(media, code, input.preferredWidth);
   if (items.length === 0) {
@@ -681,4 +696,140 @@ function queryNumber(name: string, html: string): number | null {
 
 function randomToken(length = 8): string {
   return crypto.getRandomValues(new Uint8Array(length)).reduce((value, byte) => value + (byte % 36).toString(36), "");
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function decodeBase64UrlJson(segment: string): Json | null {
+  try {
+    const padded = segment.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(segment.length / 4) * 4, "=");
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    return object(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isVideoDownloadgramEntry(entryName: string | null, mediaUrl: string): boolean {
+  if (entryName && /\.(?:mp4|mov|m4v|webm)(?:$|\?)/i.test(entryName)) {
+    return true;
+  }
+  try {
+    return /\.(?:mp4|mov|m4v|webm)$/i.test(new URL(mediaUrl).pathname);
+  } catch {
+    return false;
+  }
+}
+
+function parseDownloadgramItems(html: string, code: string): MediaItem[] {
+  const matches = html.matchAll(
+    /href=(?:\\x22|")(?:https:\/\/cdn\.downloadgram\.org\/\?token=)([^\\"']+)(?:\\x22|")/g,
+  );
+  const seen = new Set<string>();
+  const resolved: Array<{ name: string | null; url: string }> = [];
+  for (const match of matches) {
+    const payloadSegment = match[1].split(".")[1];
+    const payload = payloadSegment ? decodeBase64UrlJson(payloadSegment) : null;
+    const directUrl = payload ? string(payload.url) : null;
+    if (!directUrl || !isHttpUrl(directUrl) || seen.has(directUrl)) {
+      continue;
+    }
+    seen.add(directUrl);
+    resolved.push({ name: payload ? string(payload.filename) : null, url: directUrl });
+  }
+  const userAgent = browserUserAgent();
+  return resolved.map((entry, index) => {
+    const suffix = resolved.length > 1 ? `_${index + 1}` : "";
+    const isVideo = isVideoDownloadgramEntry(entry.name, entry.url);
+    return {
+      filename: filename(`instagram_${code}${suffix}.${isVideo ? "mp4" : "jpg"}`),
+      headers: { "user-agent": userAgent },
+      id: code,
+      kind: isVideo ? "video" : "image",
+      mime: isVideo ? "video/mp4" : "image/jpeg",
+      platform: "instagram",
+      url: entry.url,
+    };
+  });
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number.parseInt(dec, 10)))
+    .replace(/&quot;/g, "\"")
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function metaContent(html: string, property: string): string | undefined {
+  const escaped = property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const raw = html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']*)["']`, "i"))?.[1]
+    ?? html.match(new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${escaped}["']`, "i"))?.[1];
+  return raw ? decodeHtmlEntities(raw).trim() || undefined : undefined;
+}
+
+function instagramOgMetadata(html: string): PostMetadata | undefined {
+  const ogUrl = metaContent(html, "og:url");
+  const ogTitle = metaContent(html, "og:title");
+  const ogDescription = metaContent(html, "og:description");
+  const urlHandle = ogUrl?.match(/instagram\.com\/([^/?#]+)\/(?:p|reel|reels|tv)\//i)?.[1];
+  const descHandle = ogDescription?.match(/^([A-Za-z0-9._]+)\s+on\s+/i)?.[1];
+  const handle = urlHandle && !["p", "reel", "reels", "tv"].includes(urlHandle.toLowerCase()) ? urlHandle : descHandle;
+  const name = ogTitle?.match(/^(.+?)\s+on Instagram\b/i)?.[1]?.trim();
+  const text = (ogDescription?.match(/:\s*"([\s\S]+)"\.?\s*$/)?.[1]
+    ?? ogTitle?.match(/on Instagram:\s*"([\s\S]+)"\.?\s*$/i)?.[1])?.trim() || undefined;
+  if (!handle && !name && !text) return undefined;
+  return {
+    text,
+    author: handle || name ? { handle, name } : undefined,
+  };
+}
+
+async function fetchInstagramOg(net: Net, url: string): Promise<PostMetadata | undefined> {
+  try {
+    const response = await net(url, { headers: { "user-agent": "TelegramBot (like TwitterBot)" } }, 1);
+    if (!response.ok) return undefined;
+    return instagramOgMetadata(await response.text());
+  } catch {
+    return undefined;
+  }
+}
+
+async function downloadgramFallback(net: Net, url: string, code: string): Promise<PostfetchResult | null> {
+  const [items, metadata] = await Promise.all([
+    net("https://api.downloadgram.org/media", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: "https://downloadgram.org",
+        referer: "https://downloadgram.org/",
+        "user-agent": browserUserAgent(),
+      },
+      body: new URLSearchParams({ url, lang: "en" }),
+    }, 2)
+      .then(async (response) => response.ok ? parseDownloadgramItems(await response.text(), code) : [])
+      .catch(() => []),
+    fetchInstagramOg(net, url),
+  ]);
+  if (items.length === 0) return null;
+  return {
+    archiveFilename: filename(`instagram_${code}.zip`),
+    comments: [],
+    id: code,
+    items,
+    metadata,
+    platform: "instagram",
+  };
 }

@@ -72,7 +72,87 @@ describe("tiktok page fallbacks", () => {
     await expect(postfetch(url, { fetch: injectedFetch })).rejects.toMatchObject({
       status: 401, reason: "loginRequired",
     });
-    expect(requests).toEqual([url, `https://www.tiktok.com/@i/video/${id}`]);
+    expect(requests.slice(0, 2)).toEqual([url, `https://www.tiktok.com/@i/video/${id}`]);
+  });
+
+  test("recovers classified shortlinks through TikTok's mobile feed API", async () => {
+    const id = "7687401313407110407";
+    const url = "https://vt.tiktok.com/ZSgonwH4F/";
+    const injectedFetch = (async (input: string | URL | Request) => {
+      const target = String(input);
+      if (target === url) {
+        return new Response(null, {
+          status: 301,
+          headers: { location: `https://www.tiktok.com/@toreto20003/video/${id}` },
+        });
+      }
+      if (target === `https://www.tiktok.com/@i/video/${id}`) {
+        return new Response(`<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">${JSON.stringify({
+          __DEFAULT_SCOPE__: {
+            "webapp.video-detail": { itemInfo: { itemStruct: { id, video: {}, isContentClassified: true } } },
+          },
+        })}</script>`);
+      }
+      if (target.startsWith("https://api22-normal-c-alisg.tiktokv.com/aweme/v1/feed/")) {
+        return Response.json({
+          aweme_list: [
+            { aweme_id: "999", desc: "Wrong", video: { play_addr: { url_list: ["https://cdn.test/wrong.mp4"] } } },
+            {
+              aweme_id: id,
+              desc: "Classified video",
+              create_time: 1700000000,
+              author: { unique_id: "toreto20003", nickname: "Creator" },
+              statistics: { digg_count: 10, comment_count: 2, play_count: 50, share_count: 1 },
+              video: { play_addr: { url_list: ["https://cdn.test/classified.mp4"] } },
+            },
+          ],
+        });
+      }
+      return new Response("", { status: 404 });
+    }) as typeof fetch;
+
+    const result = await postfetch(url, { fetch: injectedFetch });
+    expect(result.items).toEqual([expect.objectContaining({ kind: "video", url: "https://cdn.test/classified.mp4" })]);
+    expect(result.metadata).toMatchObject({
+      text: "Classified video",
+      author: { handle: "toreto20003", name: "Creator" },
+      likeCount: 10,
+      commentCount: 2,
+    });
+  });
+
+  test("falls back to tikwm for classified slideshows when mobile feed fails", async () => {
+    const id = "7687401313407110407";
+    const injectedFetch = (async (input: string | URL | Request) => {
+      const target = String(input);
+      if (target === `https://www.tiktok.com/@i/video/${id}`) {
+        return new Response(`<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">${JSON.stringify({
+          __DEFAULT_SCOPE__: {
+            "webapp.video-detail": { itemInfo: { itemStruct: { id, video: {}, isContentClassified: true } } },
+          },
+        })}</script>`);
+      }
+      if (target.startsWith("https://api22-normal-c-alisg.tiktokv.com/")) {
+        return new Response("Unavailable", { status: 503 });
+      }
+      if (target.startsWith("https://www.tikwm.com/api/?url=")) {
+        return Response.json({
+          code: 0,
+          data: {
+            id,
+            title: "Classified slideshow",
+            images: ["https://cdn.test/1.jpg", "https://cdn.test/2.jpg"],
+            music: "https://cdn.test/sound.mp3",
+            author: { unique_id: "slide", nickname: "Slide" },
+          },
+        });
+      }
+      return new Response("", { status: 404 });
+    }) as typeof fetch;
+
+    const result = await postfetch(`https://www.tiktok.com/@slide/photo/${id}`, { fetch: injectedFetch });
+    expect(result.items.map((item) => item.kind)).toEqual(["image", "image", "audio"]);
+    expect(result.metadata?.text).toBe("Classified slideshow");
   });
 
   test("does not infer a login gate from unclassified missing media", async () => {

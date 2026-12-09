@@ -44,6 +44,8 @@ export async function resolveTiktok(input: ResolveContext): Promise<PostfetchRes
     // TikTok returns a successful hydration response with an empty video for
     // sensitive-content posts that anonymous viewers must log in to open.
     if (page.item.isContentClassified === true) {
+      const fallback = await classifiedFallback(input.net, id, input.url, user);
+      if (fallback) return fallback;
       throw new PostfetchError(401, "TikTok post requires login to open classified content", "loginRequired");
     }
     throw new Error("TikTok media not found");
@@ -334,4 +336,169 @@ function cookieHeader(headers: Headers): string | null {
     .map((part) => part.split(";")[0]?.trim())
     .filter((part): part is string => Boolean(part));
   return cookies && cookies.length > 0 ? cookies.join("; ") : null;
+}
+
+const tiktokMobileUserAgent =
+  "com.zhiliaoapp.musically/2023009040 (Linux; U; Android 9; en_US; ASUS_Z01QD; Build/PI;tt-ok/3.12.13.1)";
+
+function firstHttpString(value: unknown): string | null {
+  if (!Array.isArray(value)) return null;
+  for (const candidate of value) {
+    const text = string(candidate);
+    if (text && /^https?:\/\//i.test(text)) return text;
+  }
+  return null;
+}
+
+function normalizeMobileAweme(aweme: Json): Json {
+  const authorObj = object(aweme.author) ? aweme.author : null;
+  const stats = object(aweme.statistics) ? aweme.statistics : null;
+  const music = object(aweme.music) ? aweme.music : null;
+  const musicPlay = music && object(music.play_url) ? music.play_url : null;
+  const video = object(aweme.video) ? aweme.video : null;
+  const playAddr = video && object(video.play_addr) ? video.play_addr : null;
+  const imagePost = object(aweme.image_post_info) ? aweme.image_post_info : null;
+  const rawImages = imagePost && Array.isArray(imagePost.images) ? imagePost.images.filter(object) : [];
+  return {
+    author: authorObj
+      ? {
+          uniqueId: string(authorObj.unique_id),
+          nickname: string(authorObj.nickname),
+          verified: bool(authorObj.custom_verify ? true : undefined),
+        }
+      : undefined,
+    createTime: aweme.create_time,
+    desc: string(aweme.desc),
+    imagePost: rawImages.length > 0
+      ? {
+          images: rawImages.map((image) => {
+            const display = object(image.display_image) ? image.display_image : null;
+            const url = display ? firstHttpString(display.url_list) : null;
+            return { imageURL: { urlList: url ? [url] : [] } };
+          }),
+        }
+      : undefined,
+    locationCreated: string(aweme.region),
+    music: music
+      ? {
+          authorName: string(music.author),
+          playUrl: musicPlay ? firstHttpString(musicPlay.url_list) : null,
+          title: string(music.title),
+        }
+      : undefined,
+    stats: stats
+      ? {
+          collectCount: stats.collect_count,
+          commentCount: stats.comment_count,
+          diggCount: stats.digg_count,
+          playCount: stats.play_count,
+          shareCount: stats.share_count,
+        }
+      : undefined,
+    video: {
+      duration: video ? count(video.duration) : undefined,
+      playAddr: playAddr ? firstHttpString(playAddr.url_list) : null,
+    },
+  };
+}
+
+function normalizeTikwmData(data: Json): Json {
+  const authorObj = object(data.author) ? data.author : null;
+  const musicInfo = object(data.music_info) ? data.music_info : null;
+  const images = Array.isArray(data.images)
+    ? data.images.map(string).filter((url): url is string => Boolean(url && /^https?:\/\//i.test(url)))
+    : [];
+  const play = string(data.play);
+  const musicUrl = string(data.music);
+  return {
+    author: authorObj
+      ? {
+          uniqueId: string(authorObj.unique_id),
+          nickname: string(authorObj.nickname),
+        }
+      : undefined,
+    createTime: data.create_time,
+    desc: string(data.title),
+    imagePost: images.length > 0
+      ? { images: images.map((url) => ({ imageURL: { urlList: [url] } })) }
+      : undefined,
+    locationCreated: string(data.region),
+    music: {
+      authorName: musicInfo ? string(musicInfo.author) : null,
+      playUrl: musicUrl && /^https?:\/\//i.test(musicUrl) ? musicUrl : null,
+      title: musicInfo ? string(musicInfo.title) : null,
+    },
+    stats: {
+      collectCount: data.collect_count,
+      commentCount: data.comment_count,
+      diggCount: data.digg_count,
+      playCount: data.play_count,
+      shareCount: data.share_count,
+    },
+    video: {
+      duration: data.duration,
+      playAddr: play && /^https?:\/\//i.test(play) ? play : null,
+    },
+  };
+}
+
+async function mobileFeedFallback(net: Net, id: string, fallbackUser: string): Promise<PostfetchResult | null> {
+  const endpoint =
+    `https://api22-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aweme_id=${encodeURIComponent(id)}` +
+    "&iid=7318518857994389254&device_id=7318517321748022790&channel=googleplay" +
+    "&app_name=musical_ly&version_code=300904&device_platform=android" +
+    "&device_type=ASUS_Z01QD&os_version=9";
+  const response = await net(endpoint, { headers: { "user-agent": tiktokMobileUserAgent } }, 1).catch(() => null);
+  if (!response?.ok) return null;
+  const payload: unknown = await response.json().catch(() => null);
+  const list = object(payload) && Array.isArray(payload.aweme_list) ? payload.aweme_list.filter(object) : [];
+  const aweme = list.find((entry) => string(entry.aweme_id) === id);
+  if (!aweme) return null;
+  const item = normalizeMobileAweme(aweme);
+  const user = author(item) ?? fallbackUser;
+  const items = mediaItems(item, user, id, { "user-agent": tiktokMobileUserAgent });
+  if (items.length === 0) return null;
+  return {
+    archiveFilename: filename(`tiktok_${user}_${id}.zip`),
+    comments: [],
+    id,
+    items,
+    metadata: tiktokMetadata(item),
+    platform: "tiktok",
+  };
+}
+
+async function tikwmFallback(net: Net, url: string, fallbackId: string, fallbackUser: string): Promise<PostfetchResult | null> {
+  const userAgent = browserUserAgent();
+  const response = await net(
+    `https://www.tikwm.com/api/?url=${encodeURIComponent(url)}`,
+    { headers: { "user-agent": userAgent } },
+    1,
+  ).catch(() => null);
+  if (!response?.ok) return null;
+  const payload: unknown = await response.json().catch(() => null);
+  if (!object(payload) || payload.code !== 0 || !object(payload.data)) return null;
+  const id = string(payload.data.id) ?? fallbackId;
+  const item = normalizeTikwmData(payload.data);
+  const user = author(item) ?? fallbackUser;
+  const items = mediaItems(item, user, id, { "user-agent": userAgent });
+  if (items.length === 0) return null;
+  return {
+    archiveFilename: filename(`tiktok_${user}_${id}.zip`),
+    comments: [],
+    id,
+    items,
+    metadata: tiktokMetadata(item),
+    platform: "tiktok",
+  };
+}
+
+async function classifiedFallback(
+  net: Net,
+  id: string,
+  url: string,
+  fallbackUser: string,
+): Promise<PostfetchResult | null> {
+  return await mobileFeedFallback(net, id, fallbackUser)
+    ?? await tikwmFallback(net, url, id, fallbackUser);
 }

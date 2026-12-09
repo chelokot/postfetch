@@ -24,39 +24,49 @@ const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 const maxRedirects = 5;
 
 export async function resolveThreads(input: ResolveContext): Promise<PostfetchResult> {
-  const canonical = await resolveCanonicalUrl(input.net, input.url);
-  const code = postShortcode(canonical);
-  if (!code) {
-    throw new PostfetchError(400, "Threads post id not found");
+  let code = postShortcode(input.url) ?? asUrl(input.url).pathname.split("/").filter(Boolean).at(-1) ?? "post";
+  try {
+    const canonical = await resolveCanonicalUrl(input.net, input.url);
+    const canonicalCode = postShortcode(canonical);
+    if (!canonicalCode) {
+      throw new PostfetchError(400, "Threads post id not found");
+    }
+    code = canonicalCode;
+
+    const response = await input.net(canonical, { headers: navigationHeaders() });
+    checkResponse(response);
+    const html = await response.text();
+    const payload = parsePagePayload(html, code);
+    if (!payload.media) {
+      throw new PostfetchError(404, "Threads post unavailable: notFound", "notFound");
+    }
+
+    const media = payload.media;
+    const gatingReason = gatingFailure(media);
+    const items = threadsPostItems(media, code, input.preferredWidth, new Set([code]));
+    const metadata = threadsMetadata(media, new Set([code]));
+
+    if (items.length === 0 && !metadata.text && !metadata.extra?.quotedPost) {
+      const reason = gatingReason ?? (privateUser(media) ? "private" : "notFound");
+      throw new PostfetchError(reasonStatus(reason), `Threads post unavailable: ${reason}`, reason);
+    }
+
+    const comments = threadsComments(payload.replies, media, input.comments, input.preferredWidth);
+    return {
+      archiveFilename: filename(`threads_${code}.zip`),
+      comments,
+      id: code,
+      items,
+      metadata,
+      platform: "threads",
+    };
+  } catch (error) {
+    if (error instanceof PostfetchError && (error.reason === "ageRestricted" || error.reason === "loginRequired")) {
+      const fallback = await threadsRestrictedFallback(input.net, input.url, code);
+      if (fallback) return fallback;
+    }
+    throw error;
   }
-
-  const response = await input.net(canonical, { headers: navigationHeaders() });
-  checkResponse(response);
-  const html = await response.text();
-  const payload = parsePagePayload(html, code);
-  if (!payload.media) {
-    throw new PostfetchError(404, "Threads post unavailable: notFound", "notFound");
-  }
-
-  const media = payload.media;
-  const gatingReason = gatingFailure(media);
-  const items = threadsPostItems(media, code, input.preferredWidth, new Set([code]));
-  const metadata = threadsMetadata(media, new Set([code]));
-
-  if (items.length === 0 && !metadata.text && !metadata.extra?.quotedPost) {
-    const reason = gatingReason ?? (privateUser(media) ? "private" : "notFound");
-    throw new PostfetchError(reasonStatus(reason), `Threads post unavailable: ${reason}`, reason);
-  }
-
-  const comments = threadsComments(payload.replies, media, input.comments, input.preferredWidth);
-  return {
-    archiveFilename: filename(`threads_${code}.zip`),
-    comments,
-    id: code,
-    items,
-    metadata,
-    platform: "threads",
-  };
 }
 
 export function threadsMetadata(media: Json, seen = new Set<string>()): PostMetadata & { extra?: ThreadsExtra } {
@@ -706,4 +716,76 @@ function reasonStatus(reason: PostfetchReason): number {
     default:
       return 404;
   }
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function mapFallbackMedia(entries: unknown[], code: string): MediaItem[] {
+  const seen = new Set<string>();
+  const items: MediaItem[] = [];
+  const headers = { "user-agent": browserUserAgent() };
+  for (const raw of entries) {
+    const entry = object(raw) ? raw : null;
+    const mediaUrl = entry ? string(entry.url) : null;
+    if (!entry || !mediaUrl || !isHttpUrl(mediaUrl) || seen.has(mediaUrl)) {
+      continue;
+    }
+    seen.add(mediaUrl);
+    const type = string(entry.type);
+    const isVideo = type === "video" || /\.(?:mp4|mov|m4v|webm)(?:$|\?)/i.test(mediaUrl);
+    const suffix = entries.length > 1 ? `_${items.length + 1}` : "";
+    items.push({
+      filename: filename(`threads_${code}${suffix}.${isVideo ? "mp4" : "jpg"}`),
+      headers,
+      id: code,
+      kind: isVideo ? "video" : "image",
+      mime: isVideo ? "video/mp4" : "image/jpeg",
+      platform: "threads",
+      url: mediaUrl,
+    });
+  }
+  return items;
+}
+
+async function threadsRestrictedFallback(net: Net, url: string, code: string): Promise<PostfetchResult | null> {
+  const userAgent = browserUserAgent();
+  const snap = await net(
+    `https://snapthreads.net/api/download?url=${encodeURIComponent(url)}`,
+    { headers: { "user-agent": userAgent } },
+    1,
+  ).catch(() => null);
+  if (snap?.ok) {
+    const payload: unknown = await snap.json().catch(() => null);
+    const medias = object(payload) && Array.isArray(payload.medias) ? payload.medias : [];
+    const items = mapFallbackMedia(medias, code);
+    if (items.length > 0) {
+      return { archiveFilename: filename(`threads_${code}.zip`), comments: [], id: code, items, platform: "threads" };
+    }
+  }
+  const clipto = await net(
+    "https://www.clipto.com/api/youtube",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", "user-agent": userAgent },
+      body: JSON.stringify({ url }),
+    },
+    1,
+  ).catch(() => null);
+  if (clipto?.ok) {
+    const payload: unknown = await clipto.json().catch(() => null);
+    if (object(payload) && payload.success === true && Array.isArray(payload.medias)) {
+      const items = mapFallbackMedia(payload.medias, code);
+      if (items.length > 0) {
+        return { archiveFilename: filename(`threads_${code}.zip`), comments: [], id: code, items, platform: "threads" };
+      }
+    }
+  }
+  return null;
 }
