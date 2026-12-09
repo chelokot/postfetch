@@ -51,7 +51,7 @@ export async function resolveYoutube(input: ResolveContext): Promise<PostfetchRe
   try {
     session = await youtubeSession(input.net, id);
     const payload = await youtubePlayer(input.net, playerBody(id, session), playerHeaders(session));
-    const streams = selectStreams(payload, input.preferredWidth);
+    const streams = selectStreams(payload, input.preferredWidth, input.tryMaxBytes);
     if (!streams) {
       throw new Error("YouTube mp4 stream not found");
     }
@@ -142,13 +142,21 @@ async function resolveVisionOs(input: ResolveContext, id: string, visitorData?: 
   const master = parseMaster(await response.text(), manifestUrl, { preferOriginalAudio: true });
   // YouTube's AVC HLS variants use MPEG-TS. VP9/AV1 variants use fMP4 and
   // work with the bundled box-level merger. Require the paired AAC-LC track.
-  const variants = master.variants.filter((variant) =>
+  const eligible = master.variants.filter((variant) =>
     /(?:^|,)(?:vp09|av01)\./i.test(variant.codecs ?? "") &&
     /(?:^|,)mp4a\.40\.2(?:,|$)/i.test(variant.codecs ?? "") &&
     variant.audioGroup && master.audio[variant.audioGroup]
-  ).sort((left, right) =>
-    Math.abs(left.width - input.preferredWidth) - Math.abs(right.width - input.preferredWidth) || right.bandwidth - left.bandwidth
   );
+  const byPreference = (left: typeof eligible[number], right: typeof eligible[number]) =>
+    Math.abs(left.width - input.preferredWidth) - Math.abs(right.width - input.preferredWidth) || right.bandwidth - left.bandwidth;
+  const durationSeconds = object(payload) && object(payload.videoDetails) ? count(payload.videoDetails.lengthSeconds) : undefined;
+  let variants = [...eligible].sort(byPreference);
+  if (input.tryMaxBytes !== undefined && durationSeconds !== undefined && durationSeconds > 0 && eligible.length > 0) {
+    const fitting = eligible.filter((variant) => variant.bandwidth > 0 && (variant.bandwidth * durationSeconds) / 8 <= input.tryMaxBytes!);
+    variants = fitting.length > 0
+      ? fitting.sort(byPreference)
+      : [...eligible].sort((left, right) => left.bandwidth - right.bandwidth || left.width - right.width);
+  }
   const variant = variants[0];
   if (!variant?.audioGroup) {
     throw new Error("YouTube fragmented MP4 HLS video with AAC audio not found");
@@ -191,8 +199,12 @@ export function youtubeMetadata(payload: unknown): PostMetadata & { extra?: Yout
 // Adaptive H.264 video and AAC audio go up to 1080p with direct URLs; merging them
 // beats the progressive formats (capped at 360-720p). The progressive single-file
 // stream is the fallback when a separate-stream pair is unavailable.
-function selectStreams(payload: unknown, preferredWidth: number): { video: string; audio: string | null } | null {
+function selectStreams(payload: unknown, preferredWidth: number, tryMaxBytes?: number): { video: string; audio: string | null } | null {
   const adaptive = adaptiveFormats(payload);
+  const paired = bestSizedPair(adaptive, preferredWidth, tryMaxBytes);
+  if (paired) {
+    return paired;
+  }
   const video = bestVideo(adaptive, preferredWidth);
   const audio = bestAudio(adaptive);
   if (video && audio) {
@@ -200,6 +212,40 @@ function selectStreams(payload: unknown, preferredWidth: number): { video: strin
   }
   const progressive = selectFormat(payload);
   return progressive ? { video: progressive, audio: null } : null;
+}
+
+function bestSizedPair(formats: Json[], preferredWidth: number, tryMaxBytes?: number): { video: string; audio: string } | null {
+  if (tryMaxBytes === undefined) return null;
+  const videos = formats.filter((format) => {
+    const mimeType = string(format.mimeType);
+    return Boolean(string(format.url)) && mimeType?.startsWith("video/mp4") === true && mimeType.includes("avc1");
+  });
+  const audios = formats.filter((format) => Boolean(string(format.url)) && string(format.mimeType)?.startsWith("audio/mp4") === true);
+  if (videos.length === 0 || audios.length === 0) return null;
+  const maxAudioPref = Math.max(...audios.map(audioPreference));
+  const preferredAudios = audios.filter((format) => audioPreference(format) === maxAudioPref);
+  const pairs: Array<{ video: Json; audio: Json; bytes: number }> = [];
+  for (const video of videos) {
+    const videoBytes = count(video.contentLength);
+    if (videoBytes === undefined) continue;
+    for (const audio of preferredAudios) {
+      const audioBytes = count(audio.contentLength);
+      if (audioBytes === undefined) continue;
+      pairs.push({ video, audio, bytes: videoBytes + audioBytes });
+    }
+  }
+  if (pairs.length === 0) return null;
+  const budget = Math.floor(tryMaxBytes * 0.98);
+  const fitting = pairs.filter((pair) => pair.bytes <= budget);
+  const chosen = (fitting.length > 0
+    ? fitting.sort((left, right) =>
+        Math.abs((number(left.video.width) ?? 0) - preferredWidth) - Math.abs((number(right.video.width) ?? 0) - preferredWidth) ||
+        (number(right.audio.bitrate) ?? 0) - (number(left.audio.bitrate) ?? 0),
+      )
+    : pairs.sort((left, right) => left.bytes - right.bytes))[0];
+  const videoUrl = string(chosen.video.url);
+  const audioUrl = string(chosen.audio.url);
+  return videoUrl && audioUrl ? { video: videoUrl, audio: audioUrl } : null;
 }
 
 function adaptiveFormats(payload: unknown): Json[] {

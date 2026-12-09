@@ -102,10 +102,11 @@ function byteRange(spec: string | undefined, runningOffset: number): { length: n
   return { length: Number(match[1]), offset: match[2] === undefined ? runningOffset : Number(match[2]) };
 }
 
-// Segments are fetched with a small concurrency window: parallel enough to be fast,
-// bounded so a long playlist does not open hundreds of sockets at once.
+// Segments are fetched with a small concurrency window on short playlists, and
+// sequentially on long playlists so CDNs like YouTube GVS do not trip burst 401s.
 async function fetchSegments(net: Net, segments: Segment[], headers: HeadersInit): Promise<Uint8Array[]> {
   const results = new Array<Uint8Array>(segments.length);
+  const concurrency = segments.length > 64 ? 1 : Math.min(4, segments.length);
   let cursor = 0;
   async function worker(): Promise<void> {
     while (cursor < segments.length) {
@@ -114,7 +115,7 @@ async function fetchSegments(net: Net, segments: Segment[], headers: HeadersInit
       results[index] = await fetchSegment(net, segments[index], headers);
     }
   }
-  const workers = Array.from({ length: Math.min(8, segments.length) }, worker);
+  const workers = Array.from({ length: concurrency }, worker);
   await Promise.all(workers);
   return results;
 }

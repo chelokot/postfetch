@@ -217,4 +217,47 @@ describe("YouTube client fallback", () => {
     await expect(postfetch(url, youtubeFetch({ videoStatus: 403, playlist: "#EXTM3U\n#EXTINF:4,\nsegment.ts" })))
       .rejects.toThrow("YouTube HLS video is not fragmented MP4");
   });
+
+  test("honors tryMaxBytes for direct Android VR streams", async () => {
+    const stub = youtubeFetch({
+      audioFormats: [
+        { url: "https://cdn.test/direct-audio-high.m4a", mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000, contentLength: "24000000" },
+        { url: "https://cdn.test/direct-audio-low.m4a", mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 48000, contentLength: "9000000" },
+        { url: "https://cdn.test/direct-video-720.mp4", mimeType: 'video/mp4; codecs="avc1.4d401f"', width: 1280, contentLength: "72000000" },
+        { url: "https://cdn.test/direct-video-480.mp4", mimeType: 'video/mp4; codecs="avc1.4d401f"', width: 854, contentLength: "28000000" },
+      ],
+    });
+    const result = await postfetch(url, { ...stub, preferredWidth: 1080, tryMaxBytes: 50_000_000 });
+    expect(result.items[0].url).toBe("https://cdn.test/direct-video-480.mp4");
+    expect(result.items[0].audio?.url).toBe("https://cdn.test/direct-audio-low.m4a");
+  });
+
+  test("honors tryMaxBytes for visionOS HLS variants and picks smallest when none fit peak bandwidth", async () => {
+    const longManifest = [
+      "#EXTM3U",
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="Original",DEFAULT=YES,URI="audio.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=300000,CODECS="vp09.00.20.08,mp4a.40.2",RESOLUTION=426x240,AUDIO="aac"',
+      "240p.m3u8",
+      '#EXT-X-STREAM-INF:BANDWIDTH=600000,CODECS="vp09.00.21.08,mp4a.40.2",RESOLUTION=640x360,AUDIO="aac"',
+      "360p.m3u8",
+      '#EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS="vp09.00.31.08,mp4a.40.2",RESOLUTION=1280x720,AUDIO="aac"',
+      "720p.m3u8",
+    ].join("\n");
+    const baseFetch = youtubeFetch({ videoStatus: 403, manifest: longManifest }).fetch;
+    const fetchWithDuration = (async (input: string | URL | Request, init?: RequestInit) => {
+      const response = await baseFetch(input, init);
+      if (String(input).includes("/youtubei/v1/player")) {
+        const json = await response.json();
+        if (json.videoDetails) json.videoDetails.lengthSeconds = "1500";
+        return Response.json(json);
+      }
+      return response;
+    }) as typeof globalThis.fetch;
+
+    const fitting = await postfetch(url, { fetch: fetchWithDuration, tryMaxBytes: 120_000_000 });
+    expect(fitting.items[0].url).toBe("https://cdn.test/360p.m3u8");
+
+    const smallest = await postfetch(url, { fetch: fetchWithDuration, tryMaxBytes: 50_000_000 });
+    expect(smallest.items[0].url).toBe("https://cdn.test/240p.m3u8");
+  });
 });

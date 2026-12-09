@@ -128,4 +128,30 @@ describe("assembleHls", () => {
     const bytes = await assembleHls(net, "https://cdn.test/b/playlist.m3u8", {});
     expect([...bytes]).toEqual([10, 11, 12, 13, 14, 15, 16]);
   });
+
+  test("serializes long playlists (>64 segments) to avoid CDN burst 401s", async () => {
+    const count = 70;
+    const playlist = [
+      "#EXTM3U",
+      ...Array.from({ length: count }, (_, i) => `#EXTINF:4\nseg${i}.m4s`),
+    ].join("\n");
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith(".m3u8")) return new Response(playlist);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await Promise.resolve();
+      inFlight -= 1;
+      const idx = Number(url.match(/seg(\d+)\.m4s/)?.[1] ?? 0);
+      return new Response(Uint8Array.of(idx));
+    }) as typeof globalThis.fetch;
+
+    const bytes = await assembleHls(createNet(fetch), "https://cdn.test/long/playlist.m3u8", {});
+    expect(maxInFlight).toBe(1);
+    expect(bytes).toHaveLength(count);
+    expect(bytes[0]).toBe(0);
+    expect(bytes[count - 1]).toBe(count - 1);
+  });
 });
