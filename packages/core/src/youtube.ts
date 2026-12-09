@@ -5,8 +5,10 @@ import {
   isoFromDateString,
   number,
   object,
+  PostfetchError,
   string,
   type PostMetadata,
+  type PostfetchReason,
   type YoutubeExtra,
   type ResolveContext,
   type Json,
@@ -14,20 +16,16 @@ import {
   type PostfetchResult,
   type MediaItem,
 } from "./internal";
-import { browserUserAgent } from "./fingerprint";
 import { parseMaster } from "./hls";
 
-type YoutubeSession = {
-  cookie: string;
-  signatureTimestamp: number;
-  visitorData: string;
-};
-
-const androidVrClient = {
-  name: "ANDROID_VR",
-  number: "28",
-  userAgent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-  version: "1.65.10",
+const iosProducerClient = {
+  clientName: "IOS_PRODUCER",
+  clientVersion: "0.147.945",
+  deviceMake: "Apple",
+  deviceModel: "iPhone16,2",
+  userAgent: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+  osName: "iPhone",
+  osVersion: "18.3.2.22D82",
 };
 
 const visionOsClient = {
@@ -40,22 +38,28 @@ const visionOsClient = {
   osVersion: "26.5.23O471",
 };
 
-const browserCookie = "PREF=hl=en&tz=UTC; SOCS=CAI";
-
 export async function resolveYoutube(input: ResolveContext): Promise<PostfetchResult> {
   const id = youtubeVideoId(input.url);
   if (!id) {
     throw new Error("YouTube video id not found");
   }
-  let session: YoutubeSession | undefined;
   try {
-    session = await youtubeSession(input.net, id);
-    const payload = await youtubePlayer(input.net, playerBody(id, session), playerHeaders(session));
+    const headers = { "user-agent": iosProducerClient.userAgent };
+    const payload = await youtubePlayer(input.net, {
+      videoId: id,
+      contentCheckOk: true,
+      racyCheckOk: true,
+      context: { client: { ...iosProducerClient, hl: "en", gl: "US" } },
+    }, {
+      ...headers,
+      "content-type": "application/json",
+      "x-youtube-client-name": "92",
+      "x-youtube-client-version": iosProducerClient.clientVersion,
+    });
     const streams = selectStreams(payload, input.preferredWidth, input.tryMaxBytes);
     if (!streams) {
       throw new Error("YouTube mp4 stream not found");
     }
-    const headers = { "user-agent": androidVrClient.userAgent };
     // A successful player response can still contain CDN URLs that return 403.
     // Check the actual GET and cancel its body: HEAD/Range probes can succeed
     // even when YouTube rejects the full download.
@@ -63,12 +67,36 @@ export async function resolveYoutube(input: ResolveContext): Promise<PostfetchRe
     return youtubeResult(id, payload, streams, headers);
   } catch (primaryError) {
     try {
-      return await resolveVisionOs(input, id, session?.visitorData);
+      return await resolveVisionOs(input, id);
     } catch (fallbackError) {
       const message = (error: unknown) => error instanceof Error ? error.message : String(error);
-      throw new Error(`YouTube resolution failed: ${message(primaryError)}; visionOS HLS: ${message(fallbackError)}`, { cause: fallbackError });
+      const combined = `YouTube resolution failed: ${message(primaryError)}; visionOS HLS: ${message(fallbackError)}`;
+      const failure = youtubeFailure(primaryError, fallbackError);
+      if (failure) {
+        throw new PostfetchError(failure.status, combined, failure.reason);
+      }
+      throw new Error(combined, { cause: fallbackError });
     }
   }
+}
+
+function youtubeFailure(primary: unknown, fallback: unknown): { status: number; reason: PostfetchReason } | null {
+  const text = [primary, fallback]
+    .map((error) => error instanceof Error ? error.message : String(error))
+    .join(" ");
+  if (/sign in to confirm your age|age-?restricted/i.test(text)) {
+    return { status: 403, reason: "ageRestricted" };
+  }
+  if (/this video is private/i.test(text)) {
+    return { status: 403, reason: "private" };
+  }
+  if (/video has been removed|no longer available/i.test(text)) {
+    return { status: 404, reason: "deleted" };
+  }
+  if (/this video is unavailable|video unavailable/i.test(text)) {
+    return { status: 404, reason: "notFound" };
+  }
+  return null;
 }
 
 async function youtubePlayer(net: Net, body: Json, headers: HeadersInit): Promise<unknown> {
@@ -116,19 +144,18 @@ async function probeStream(net: Net, url: string, headers: HeadersInit): Promise
   }
 }
 
-async function resolveVisionOs(input: ResolveContext, id: string, visitorData?: string): Promise<PostfetchResult> {
+async function resolveVisionOs(input: ResolveContext, id: string): Promise<PostfetchResult> {
   const headers = { "user-agent": visionOsClient.userAgent };
   const payload = await youtubePlayer(input.net, {
     videoId: id,
     contentCheckOk: true,
     racyCheckOk: true,
-    context: { client: { ...visionOsClient, hl: "en", gl: "US", ...(visitorData ? { visitorData } : {}) } },
+    context: { client: { ...visionOsClient, hl: "en", gl: "US" } },
   }, {
     ...headers,
     "content-type": "application/json",
     "x-youtube-client-name": "101",
     "x-youtube-client-version": visionOsClient.clientVersion,
-    ...(visitorData ? { "x-goog-visitor-id": visitorData } : {}),
   });
   const streaming = object(payload) && object(payload.streamingData) ? payload.streamingData : null;
   const manifestUrl = streaming ? string(streaming.hlsManifestUrl) : null;
@@ -293,103 +320,6 @@ function audioPreference(format: Json): number {
     return 2;
   }
   return track?.audioIsDefault === true ? 1 : 0;
-}
-
-function playerBody(id: string, session: YoutubeSession): Json {
-  return {
-    contentCheckOk: true,
-    context: {
-      client: {
-        androidSdkVersion: 32,
-        clientName: androidVrClient.name,
-        clientVersion: androidVrClient.version,
-        deviceMake: "Oculus",
-        deviceModel: "Quest 3",
-        gl: "US",
-        hl: "en",
-        osName: "Android",
-        osVersion: "12L",
-        timeZone: "UTC",
-        userAgent: androidVrClient.userAgent,
-        utcOffsetMinutes: 0,
-        visitorData: session.visitorData,
-      },
-    },
-    playbackContext: {
-      contentPlaybackContext: {
-        html5Preference: "HTML5_PREF_WANTS",
-        signatureTimestamp: session.signatureTimestamp,
-      },
-    },
-    racyCheckOk: true,
-    videoId: id,
-  };
-}
-
-async function youtubeSession(net: Net, id: string): Promise<YoutubeSession> {
-  const response = await net(`https://www.youtube.com/watch?v=${id}&bpctr=9999999999&has_verified=1`, {
-    headers: {
-      accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      "accept-language": "en-us,en;q=0.5",
-      cookie: browserCookie,
-      "sec-fetch-mode": "navigate",
-      "user-agent": browserUserAgent(),
-    },
-  });
-  if (!response.ok) {
-    throw new Error(`YouTube page failed: ${response.status}`);
-  }
-  const page = await response.text();
-  const visitorData = string(page.match(/"visitorData":"([^"]+)"/)?.[1]);
-  if (!visitorData) {
-    throw new Error("YouTube visitor data not found");
-  }
-  const playerPath = string(page.match(/"jsUrl":"([^"]+)"/)?.[1]) ?? string(page.match(/"PLAYER_JS_URL":"([^"]+)"/)?.[1]);
-  if (!playerPath) {
-    throw new Error("YouTube player url not found");
-  }
-  return {
-    cookie: youtubeCookie(response.headers),
-    signatureTimestamp: await signatureTimestamp(net, playerPath),
-    visitorData,
-  };
-}
-
-function playerHeaders(session: YoutubeSession): Headers {
-  return new Headers({
-    "content-type": "application/json",
-    cookie: `${browserCookie}; ${session.cookie}`,
-    origin: "https://www.youtube.com",
-    "user-agent": androidVrClient.userAgent,
-    "x-goog-visitor-id": session.visitorData,
-    "x-youtube-client-name": androidVrClient.number,
-    "x-youtube-client-version": androidVrClient.version,
-  });
-}
-
-function youtubeCookie(headers: Headers): string {
-  const readable = headers as Headers & { getSetCookie?: () => string[] };
-  const fallback = headers.get("set-cookie");
-  const cookieHeaders = readable.getSetCookie ? readable.getSetCookie() : fallback ? [fallback] : [];
-  return cookieHeaders
-    .map((header) => string(header.split(";", 1)[0]))
-    .filter(string)
-    .join("; ");
-}
-
-async function signatureTimestamp(net: Net, playerPath: string): Promise<number> {
-  const response = await net(new URL(playerPath, "https://www.youtube.com").toString(), {
-    headers: { "user-agent": browserUserAgent() },
-  });
-  if (!response.ok) {
-    throw new Error(`YouTube player failed: ${response.status}`);
-  }
-  const player = await response.text();
-  const timestamp = number(Number(player.match(/signatureTimestamp[:=](\d+)/)?.[1] ?? player.match(/sts[:=](\d+)/)?.[1]));
-  if (!timestamp) {
-    throw new Error("YouTube signature timestamp not found");
-  }
-  return timestamp;
 }
 
 export function youtubeVideoId(input: string): string | null {

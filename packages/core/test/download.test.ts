@@ -86,4 +86,30 @@ describe("buffered download retries", () => {
     await expect(response.arrayBuffer()).rejects.toBe(interrupted);
     expect(calls).toBe(1);
   });
+
+  test("fetches googlevideo videoplayback streams in 8 MiB query ranges while preserving signed params", async () => {
+    const requested: string[] = [];
+    const total = 8 * 1024 * 1024 + 5;
+    const signedUrl = `https://rr1---sn-test.googlevideo.com/videoplayback?expire=1&clen=${total}&sparams=expire%2Cclen&sig=abc`;
+    const ytItem: MediaItem = {
+      ...item,
+      platform: "youtube",
+      url: signedUrl,
+    };
+    const fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      requested.push(url);
+      if (url.endsWith("&range=0-8388607")) return new Response(Uint8Array.of(10, 20));
+      if (url.endsWith("&range=8388608-8388612")) return new Response(Uint8Array.of(30, 40, 50));
+      throw new Error(`Unexpected range URL ${url}`);
+    }) as typeof globalThis.fetch;
+    const result = await archive({ platform: "youtube", id: "yt", comments: [], items: [ytItem], archiveFilename: "yt.zip" }, { fetch });
+    expect(requested).toEqual([
+      `${signedUrl}&range=0-8388607`,
+      `${signedUrl}&range=8388608-8388612`,
+    ]);
+    const view = new DataView(result.bytes.buffer);
+    const offset = 30 + view.getUint16(26, true) + view.getUint16(28, true);
+    expect(result.bytes.subarray(offset, offset + 5)).toEqual(Uint8Array.of(10, 20, 30, 40, 50));
+  });
 });

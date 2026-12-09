@@ -58,7 +58,7 @@ function fixture(options: {
       if (options.unavailableVideos?.includes(body.videoId)) {
         return Response.json({ playabilityStatus: { status: "UNPLAYABLE", reason: "This video is not available" } });
       }
-      if (options.fallback && body.context.client.clientName === "ANDROID_VR") {
+      if (options.fallback && body.context.client.clientName === "IOS_PRODUCER") {
         return Response.json({ playabilityStatus: { status: "ERROR" } });
       }
       return Response.json({
@@ -84,6 +84,14 @@ function fixture(options: {
     throw new Error(`Unexpected URL ${url}`);
   }) as typeof globalThis.fetch;
   return { fetch, calls };
+}
+
+function attemptedVideoIds(calls: Array<{ url: string; init?: RequestInit }>): string[] {
+  return calls
+    .filter(({ url }) => url.includes("/youtubei/v1/player"))
+    .map(({ init }) => JSON.parse(String(init?.body)) as { videoId: string; context: { client: { clientName: string } } })
+    .filter((body) => body.context.client.clientName === "IOS_PRODUCER")
+    .map((body) => body.videoId);
 }
 
 describe("Spotify YouTube matching", () => {
@@ -117,14 +125,14 @@ describe("Spotify YouTube matching", () => {
     const result = await postfetch(spotifyUrl, stub);
     expect(result.items[0].id).toBe(otherId);
     expect(stub.calls.filter(({ url }) => url.includes("/results?")).length).toBe(1);
-    expect(stub.calls.filter(({ url }) => url.includes("/watch?")).map(({ url }) => new URL(url).searchParams.get("v"))).toEqual([videoId, otherId]);
+    expect(attemptedVideoIds(stub.calls)).toEqual([videoId, otherId]);
   });
 
   test("deduplicates unavailable uploads across queries and caps original resolution attempts at three", async () => {
     const ids = [videoId, "Jj9RSrfs4tY", "cPzhNzqt9LB", "cPzhNzqt9LC"];
     const stub = fixture({ candidates: ids.map((videoId) => candidate({ videoId })), unavailableVideos: ids });
     await expect(postfetch(spotifyUrl, stub)).rejects.toThrow("This video is not available");
-    expect(stub.calls.filter(({ url }) => url.includes("/watch?")).map(({ url }) => new URL(url).searchParams.get("v"))).toEqual(ids.slice(0, 3));
+    expect(attemptedVideoIds(stub.calls)).toEqual(ids.slice(0, 3));
     expect(stub.calls.filter(({ url }) => url.includes("/results?")).length).toBe(4);
   });
 
@@ -136,7 +144,7 @@ describe("Spotify YouTube matching", () => {
     const result = await postfetch(spotifyUrl, stub);
     expect(result.items[0].id).toBe(videoId);
     expect(result.metadata?.extra).not.toHaveProperty("youtubeLiveFallback");
-    expect(stub.calls.filter(({ url }) => url.includes("/watch?")).length).toBe(1);
+    expect(attemptedVideoIds(stub.calls)).toEqual([videoId]);
   });
 
   test("uses a live performance only after original searches and resolution fail", async () => {
@@ -145,7 +153,7 @@ describe("Spotify YouTube matching", () => {
     expect(result.items[0].id).toBe(liveId);
     expect(result.metadata?.extra).toMatchObject({ youtubeUrl: `https://www.youtube.com/watch?v=${liveId}`, youtubeLiveFallback: true });
     expect(stub.calls.filter(({ url }) => url.includes("/results?")).length).toBe(4);
-    expect(stub.calls.filter(({ url }) => url.includes("/watch?")).map(({ url }) => new URL(url).searchParams.get("v"))).toEqual([videoId, liveId]);
+    expect(attemptedVideoIds(stub.calls)).toEqual([videoId, liveId]);
   });
 
   test("finds Moonpills by its joined title and matches the long Chkbns abbreviation", async () => {
@@ -172,7 +180,7 @@ describe("Spotify YouTube matching", () => {
         candidates: [candidate({ title: { simpleText: "Cheekbones - Moonpills (Live)" }, ownerText: { simpleText: "Oxygen Studio" }, lengthText: { simpleText: "4:17" }, ...override })],
       });
       await expect(postfetch(spotifyUrl, stub)).rejects.toMatchObject({ reason: "noMatch" });
-      expect(stub.calls.some(({ url }) => url.includes("/watch?"))).toBe(false);
+      expect(stub.calls.some(({ url }) => url.includes("/youtubei/v1/player"))).toBe(false);
     });
   }
 
@@ -187,7 +195,7 @@ describe("Spotify YouTube matching", () => {
     const ids = [liveId, "Jj9RSrfs4tY", "cPzhNzqt9LC"];
     const stub = fixture({ candidates: ids.map((videoId) => ({ ...liveVideo, videoId })), unavailableVideos: ids });
     await expect(postfetch(spotifyUrl, stub)).rejects.toThrow("This video is not available");
-    expect(stub.calls.filter(({ url }) => url.includes("/watch?")).map(({ url }) => new URL(url).searchParams.get("v"))).toEqual(ids.slice(0, 2));
+    expect(attemptedVideoIds(stub.calls)).toEqual(ids.slice(0, 2));
   });
 
   test("preserves the YouTube HLS fallback", async () => {

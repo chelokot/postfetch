@@ -339,6 +339,19 @@ describe("live network", () => {
   );
 
   test.skipIf(!runs("youtube"))(
+    "youtube made-for-kids video resolves and downloads cleanly",
+    async () => {
+      const result = await postfetch("https://www.youtube.com/watch?v=1HNKap6-52Y");
+      expect(result.platform).toBe("youtube");
+      expect(result.items[0]?.kind).toBe("video");
+      expect(result.items[0]?.audio).toBeDefined();
+      const bytes = new Uint8Array(await (await download(result.items[0])).arrayBuffer());
+      expect(bytes.byteLength).toBeGreaterThan(100_000);
+    },
+    60_000,
+  );
+
+  test.skipIf(!runs("youtube"))(
     "youtube short resolves to MP4 media",
     async () => {
       const result = await postfetch("https://www.youtube.com/shorts/r5FpeOJItbw");

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { youtubeVideoId } from "../src/youtube";
-import { postfetch } from "../src/index";
+import { PostfetchError, postfetch } from "../src/index";
 
 describe("youtube url parsing", () => {
   test("extracts watch, shorts, live, embed and youtu.be ids", () => {
@@ -33,9 +33,12 @@ const manifest = [
 function youtubeFetch(options: {
   videoStatus?: number;
   audioStatus?: number;
-  androidUnavailable?: boolean;
-  missingSession?: boolean;
+  primaryUnavailable?: boolean;
+  primaryStatus?: string;
+  primaryReason?: string;
   visionUnavailable?: boolean;
+  visionStatus?: string;
+  visionReason?: string;
   missingManifest?: boolean;
   manifest?: string;
   playlist?: string;
@@ -45,17 +48,17 @@ function youtubeFetch(options: {
   const probes: string[] = [];
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
-    if (url.includes("youtube.com/watch")) {
-      return new Response(options.missingSession ? "no session" : '"visitorData":"visitor-123","jsUrl":"/s/player/test/base.js"');
-    }
-    if (url.includes("/s/player/")) return new Response("signatureTimestamp:20000");
     if (url.includes("/youtubei/v1/player")) {
       const body = JSON.parse(String(init?.body));
       const client = body.context.client.clientName;
       clients.push(client);
-      if (client === "ANDROID_VR") {
+      if (client === "IOS_PRODUCER") {
+        expect(new Headers(init?.headers).get("x-youtube-client-name")).toBe("92");
         return Response.json({
-          playabilityStatus: { status: options.androidUnavailable ? "ERROR" : "OK", reason: "Android unavailable" },
+          playabilityStatus: {
+            status: options.primaryStatus ?? (options.primaryUnavailable ? "ERROR" : "OK"),
+            reason: options.primaryReason ?? "iOS producer unavailable",
+          },
           streamingData: { adaptiveFormats: [
             { url: "https://cdn.test/direct-video.mp4", mimeType: 'video/mp4; codecs="avc1.4d401f"', width: 720 },
             ...(options.audioFormats ?? [{ url: "https://cdn.test/direct-audio.m4a", mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000 }]),
@@ -66,9 +69,11 @@ function youtubeFetch(options: {
       expect(client).toBe("VISIONOS");
       expect(new Headers(init?.headers).get("x-youtube-client-name")).toBe("101");
       expect(body.videoId).toBe("7KZQlvBXphg");
-      expect(body.context.client.visitorData).toBe(options.missingSession ? undefined : "visitor-123");
       return Response.json({
-        playabilityStatus: { status: options.visionUnavailable ? "LOGIN_REQUIRED" : "OK", reason: "Sign in required" },
+        playabilityStatus: {
+          status: options.visionStatus ?? (options.visionUnavailable ? "LOGIN_REQUIRED" : "OK"),
+          reason: options.visionReason ?? "Sign in required",
+        },
         streamingData: options.missingManifest ? {} : { hlsManifestUrl: "https://cdn.test/master.m3u8" },
         videoDetails: { title: "Fallback clip", author: "Creator", lengthSeconds: "67" },
       });
@@ -99,7 +104,7 @@ describe("YouTube client fallback", () => {
     const result = await postfetch(url, stub);
     expect(result.items[0].url).toBe("https://cdn.test/direct-video.mp4");
     expect(result.items[0].hls).toBeUndefined();
-    expect(stub.clients).toEqual(["ANDROID_VR"]);
+    expect(stub.clients).toEqual(["IOS_PRODUCER"]);
     expect(stub.probes).toHaveLength(2);
   });
 
@@ -171,7 +176,7 @@ describe("YouTube client fallback", () => {
     test(`falls back when the direct ${track} stream returns 403`, async () => {
       const stub = youtubeFetch({ [`${track}Status`]: 403 });
       const result = await postfetch(url, stub);
-      expect(stub.clients).toEqual(["ANDROID_VR", "VISIONOS"]);
+      expect(stub.clients).toEqual(["IOS_PRODUCER", "VISIONOS"]);
       expect(result.items[0]).toMatchObject({
         hls: true, mime: "video/mp4", url: "https://cdn.test/video.m3u8",
         audio: { url: "https://cdn.test/audio.m3u8" },
@@ -186,16 +191,52 @@ describe("YouTube client fallback", () => {
     expect(result.items[0].url).toBe("https://cdn.test/large.m3u8");
   });
 
-  test("falls back when the Android player is unavailable", async () => {
-    const stub = youtubeFetch({ androidUnavailable: true });
+  test("falls back when the primary player is unavailable", async () => {
+    const stub = youtubeFetch({ primaryUnavailable: true });
     expect((await postfetch(url, stub)).items[0].hls).toBe(true);
     expect(stub.probes).toHaveLength(0);
   });
 
-  test("can use visionOS without the Android session bootstrap", async () => {
-    const stub = youtubeFetch({ missingSession: true });
-    expect((await postfetch(url, stub)).items[0].hls).toBe(true);
-    expect(stub.clients).toEqual(["VISIONOS"]);
+  test("attaches typed reasons for age-restricted, private, deleted and unavailable videos", async () => {
+    const cases = [
+      ["LOGIN_REQUIRED", "Sign in to confirm your age", 403, "ageRestricted"],
+      ["LOGIN_REQUIRED", "This video is private", 403, "private"],
+      ["ERROR", "This video has been removed by the uploader", 404, "deleted"],
+      ["ERROR", "This video is unavailable", 404, "notFound"],
+    ] as const;
+    for (const [status, reasonText, expectedStatus, expectedReason] of cases) {
+      let caught: unknown;
+      try {
+        await postfetch(url, youtubeFetch({
+          primaryStatus: status,
+          primaryReason: reasonText,
+          visionStatus: status,
+          visionReason: reasonText,
+        }));
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(PostfetchError);
+      expect((caught as PostfetchError).status).toBe(expectedStatus);
+      expect((caught as PostfetchError).reason).toBe(expectedReason);
+    }
+  });
+
+  test("leaves bot-check errors untyped so callers can retry directly", async () => {
+    let caught: unknown;
+    try {
+      await postfetch(url, youtubeFetch({
+        primaryStatus: "LOGIN_REQUIRED",
+        primaryReason: "Sign in to confirm you’re not a bot",
+        visionStatus: "LOGIN_REQUIRED",
+        visionReason: "Sign in to confirm you’re not a bot",
+      }));
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).not.toBeInstanceOf(PostfetchError);
+    expect((caught as Error).message).toContain("Sign in to confirm you’re not a bot");
   });
 
   test("reports both client failures instead of returning a blocked URL", async () => {

@@ -1,8 +1,13 @@
 import { assembleHls } from "./hls";
 import { createNet, PostfetchError, readBody, type MediaItem, type Net, type PostfetchResult } from "./internal";
+import { concat } from "./isobmff";
 import { prepareMp4 } from "./mp4-remux";
 import { mergeAudioVideo } from "./remux";
 import { zip } from "./zip";
+
+// YouTube GVS throttles open-ended GETs and >10 MiB range requests to playback
+// bitrate; fetching 8 MiB query ranges keeps adaptive downloads at full line rate.
+const YOUTUBE_RANGE_CHUNK_BYTES = 8 * 1024 * 1024;
 
 // A muxed item carries a separate audio stream; an HLS item carries playlists.
 // Either way the bytes must be assembled in-process rather than streamed.
@@ -270,12 +275,46 @@ async function mergedBytes(net: Net, item: MediaItem, audio: NonNullable<MediaIt
 }
 
 async function fetchBytes(net: Net, url: string, headers: HeadersInit): Promise<Uint8Array> {
+  const totalBytes = youtubeRangeLength(url);
+  if (totalBytes !== null) {
+    const separator = url.includes("?") ? "&" : "?";
+    const chunks: Uint8Array[] = [];
+    for (let offset = 0; offset < totalBytes; offset += YOUTUBE_RANGE_CHUNK_BYTES) {
+      const end = Math.min(offset + YOUTUBE_RANGE_CHUNK_BYTES - 1, totalBytes - 1);
+      chunks.push(await fetchSingleBytes(net, `${url}${separator}range=${offset}-${end}`, headers));
+    }
+    return chunks.length === 1 ? chunks[0] : concat(chunks);
+  }
+  return fetchSingleBytes(net, url, headers);
+}
+
+async function fetchSingleBytes(net: Net, url: string, headers: HeadersInit): Promise<Uint8Array> {
   return readBody(net, url, { headers }, async (response) => {
     if (!response.ok) {
       throw new PostfetchError(502, `download failed: ${response.status}`);
     }
     return new Uint8Array(await response.arrayBuffer());
   });
+}
+
+function youtubeRangeLength(rawUrl: string): number | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (!/(?:^|\.)googlevideo\.com$/i.test(parsed.hostname) || !parsed.pathname.startsWith("/videoplayback")) {
+      return null;
+    }
+    if (parsed.searchParams.has("range")) {
+      return null;
+    }
+    const rawLength = parsed.searchParams.get("clen");
+    if (!rawLength || !/^\d+$/.test(rawLength)) {
+      return null;
+    }
+    const total = Number(rawLength);
+    return Number.isSafeInteger(total) && total > 0 ? total : null;
+  } catch {
+    return null;
+  }
 }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
