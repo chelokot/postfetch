@@ -151,39 +151,67 @@ describe.skipIf(!hasFfmpeg)("audio slider encoding (local FFmpeg)", () => {
     }
   }, 15000);
 
-  test("rounds minimum delays up to frames and fits the audio without losing visuals", async () => {
+  test("rounds delays up to frames and loops whole visual cycles to cover the audio", async () => {
     for (const delay of [1, 250.5]) {
       const blob = await buildAudioSliderVideo([item("image", "red.png"), item("image", "green.png"), item("audio", "sound.wav")], { delay, width: 160, height: 160, fetch });
       const path = `${directory}/delay-${delay}.mp4`;
       await writeFile(path, new Uint8Array(await blob.arrayBuffer()));
       const metadata = probe(path);
-      const frames = Math.max(2, Math.ceil(delay * 30 / 1000), Math.ceil(0.2 * 30 / 2));
-      expect(Number(metadata.streams[0].nb_frames)).toBe(frames * 2);
+      const slotFrames = Math.max(2, Math.ceil(delay * 30 / 1000));
+      const cycleFrames = slotFrames * 2;
+      const cycles = Math.max(1, Math.ceil((0.2 - 1e-4) / (cycleFrames / 30)));
+      const totalFrames = cycleFrames * cycles;
+      expect(Number(metadata.streams[0].nb_frames)).toBe(totalFrames);
       expect(pixel(frame(path, 0), 80)[0]).toBeGreaterThan(220);
-      expect(pixel(frame(path, (frames * 2 - 1) / 30), 80)[1]).toBeGreaterThan(220);
+      expect(pixel(frame(path, (totalFrames - 1) / 30), 80)[1]).toBeGreaterThan(220);
     }
   }, 15000);
 
-  test("extends slides for the whole track, including its final audio samples", async () => {
-    for (const visuals of [[item("image", "red.png")], [item("image", "red.png"), item("image", "green.png")]]) {
-      const blob = await buildAudioSliderVideo([...visuals, item("audio", "long.wav")], { delay: 100, width: 160, height: 160, fetch });
-      const path = `${directory}/long-${visuals.length}.mp4`;
-      await writeFile(path, new Uint8Array(await blob.arrayBuffer()));
-      const metadata = probe(path);
-      const duration = Number(metadata.streams[0].duration);
-      expect(duration).toBeGreaterThanOrEqual(2.45);
-      expect(duration).toBeLessThan(2.45 + visuals.length / 30 + 0.001);
-      expect(Number(metadata.streams[1].duration)).toBeGreaterThanOrEqual(2.45);
-      if (visuals.length === 2) {
-        expect(pixel(frame(path, 0.8), 80)[0]).toBeGreaterThan(220);
-        expect(pixel(frame(path, 2.3), 80)[1]).toBeGreaterThan(220);
-      }
-      const pcm = ffmpeg(["-ss", "2.35", "-i", path, "-t", "0.08", "-vn", "-ac", "1", "-ar", "8000", "-f", "f32le", "pipe:1"]);
+  test("loops multi-visual cycles at the configured delay and restarts audio to finish the final cycle", async () => {
+    // Single visual stretches to cover the full 2.45 s track without restarting audio.
+    const singleBlob = await buildAudioSliderVideo([item("image", "red.png"), item("audio", "long.wav")], { delay: 1000, width: 160, height: 160, fetch });
+    const singlePath = `${directory}/long-1.mp4`;
+    await writeFile(singlePath, new Uint8Array(await singleBlob.arrayBuffer()));
+    const singleMeta = probe(singlePath);
+    expect(Number(singleMeta.streams[0].duration)).toBeGreaterThanOrEqual(2.45);
+    expect(Number(singleMeta.streams[0].duration)).toBeLessThan(2.55);
+    expect(Number(singleMeta.streams[1].duration)).toBeGreaterThanOrEqual(2.45);
+
+    // Two visuals at 1000 ms (2 s cycle) with 2.45 s audio (1.225 cycles) loop for 2 full cycles (4 s),
+    // sliding back from green to red at t=1.85 s and looping audio through 2.45..4.0 s.
+    const multiBlob = await buildAudioSliderVideo(
+      [item("image", "red.png"), item("image", "green.png"), item("audio", "long.wav")],
+      { delay: 1000, width: 160, height: 160, fetch },
+    );
+    const multiPath = `${directory}/long-2.mp4`;
+    await writeFile(multiPath, new Uint8Array(await multiBlob.arrayBuffer()));
+    const multiMeta = probe(multiPath);
+    expect(Number(multiMeta.streams[0].nb_frames)).toBe(120);
+    expect(Number(multiMeta.streams[0].duration)).toBeCloseTo(4, 1);
+    expect(Number(multiMeta.streams[1].duration)).toBeCloseTo(4, 1);
+    expect(pixel(frame(multiPath, 0.3), 80)[0]).toBeGreaterThan(220); // cycle 1: red
+    expect(pixel(frame(multiPath, 1.3), 80)[1]).toBeGreaterThan(220); // cycle 1: green
+    const wrapping = frame(multiPath, 1.85);
+    expect(pixel(wrapping, 20)[1]).toBeGreaterThan(220); // outgoing green moved left
+    expect(pixel(wrapping, 140)[0]).toBeGreaterThan(220); // incoming red arrived from right
+    expect(pixel(frame(multiPath, 2.3), 80)[0]).toBeGreaterThan(220); // cycle 2: red
+    expect(pixel(frame(multiPath, 3.8), 80)[1]).toBeGreaterThan(220); // cycle 2: green stays to end
+
+    // Audio continues past 2.45 s by restarting from the beginning until 4.0 s.
+    for (const time of [2.35, 3.2]) {
+      const pcm = ffmpeg(["-ss", String(time), "-i", multiPath, "-t", "0.1", "-vn", "-ac", "1", "-ar", "8000", "-f", "f32le", "pipe:1"]);
       let energy = 0;
-      for (let offset = 0; offset < pcm.length; offset += 4) energy += pcm.readFloatLE(offset) ** 2;
+      let crossings = 0;
+      for (let offset = 4; offset < pcm.length; offset += 4) {
+        const value = pcm.readFloatLE(offset);
+        energy += value * value;
+        if (pcm.readFloatLE(offset - 4) <= 0 && value > 0) crossings += 1;
+      }
       expect(energy / (pcm.length / 4)).toBeGreaterThan(0.001);
+      expect(crossings).toBeGreaterThan(40);
+      expect(crossings).toBeLessThan(48);
     }
-  }, 15000);
+  }, 20000);
 
   test("reports download/encoding failures and removes temporary files", async () => {
     const before = new Set(await readdir(tmpdir()));

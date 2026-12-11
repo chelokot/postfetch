@@ -96,15 +96,16 @@ form.append("video", blob, "slideshow.mp4");
 ```
 
 `buildAudioSliderVideo` requires one or more `image`/`video` items followed by
-exactly one `audio` item. `delay` is the minimum milliseconds per visual. The
-actual slot is `max(delay / 1000, audio duration / visual count)` seconds, rounded
-up to 30 fps (minimum two frames), so the audio can finish. Each slot includes a
-right-to-left transition over the last 300 ms (or half the slot, whichever is
-shorter). Total duration is visual count × slot duration. The last
-visual stays on screen, and a single visual has no transition. Video clips loop
-or trim to fit; their original audio is discarded. If the selected minimum makes
-the video longer than the audio, the track loops and is trimmed to fit. Otherwise
-it plays once, with silence filling any final partial-frame rounding remainder.
+exactly one `audio` item. `delay` sets the milliseconds per visual, rounded up
+to 30 fps (minimum two frames). When there are multiple visuals and the audio is
+longer than one full cycle, visuals loop for enough whole cycles to cover the
+track. Each slot includes a right-to-left transition over the last 300 ms (or
+half the slot, whichever is shorter), including the wrap back to the first
+visual between cycles. The last visual of the final cycle stays on screen; a
+single visual has no transition and stretches to cover the audio when the track
+is longer than `delay`. Video clips loop or trim to fit; their original audio is
+discarded. Whenever the video is longer than the audio (including partial final
+cycles), the track loops from the start and is trimmed to the end of the video.
 
 This path is platform-independent and also accepts one photo with a soundtrack.
 An audio item's optional `clip: { start, duration? }` selects a segment in seconds

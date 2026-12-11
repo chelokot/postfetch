@@ -4,7 +4,7 @@ import { nodeRuntime } from "./mp4-remux";
 
 /** Options for {@link buildAudioSliderVideo}. Requires a local FFmpeg binary. */
 export type AudioSliderVideoOptions = DownloadOptions & {
-  /** Minimum time per visual item in milliseconds, including its outgoing transition. */
+  /** Time per visual item in milliseconds, including its outgoing transition. */
   delay: number;
   /** Output width in pixels; a positive even integer. Defaults to 720. */
   width?: number;
@@ -17,6 +17,7 @@ export type AudioSliderVideoOptions = DownloadOptions & {
 };
 
 const fps = 30;
+const cycleRoundingEpsilon = 1e-4;
 
 /**
  * Build an H.264/AAC MP4 Blob from one or more images/videos followed by exactly
@@ -24,14 +25,18 @@ const fps = 30;
  * Visuals retain their aspect ratio, padded with black to the output size.
  * Video clips play from the beginning, looping or trimming to fit; their own
  * audio is discarded. The final audio item's optional `clip` selects the attached
- * segment; otherwise the whole track plays. When the minimum slideshow duration
- * is longer, that segment/track loops and is trimmed to the result.
+ * segment; otherwise the whole track plays.
  *
- * Each visual gets at least `delay` ms or audio duration / visual count,
- * whichever is longer (rounded up to 30 fps, minimum two frames). Adjacent
- * visuals slide right to left over the last 300 ms or half the slot, whichever
- * is shorter. The last visual stays on screen; a single visual has no transition.
- * Total duration is the number of visuals times the computed slot duration.
+ * Each visual plays for `delay` ms (rounded up to 30 fps, minimum two frames).
+ * When there are multiple visuals and the audio is longer than one full cycle,
+ * the visuals loop for as many whole cycles as needed to cover the track, with
+ * adjacent visuals (including the wrap from the last visual back to the first)
+ * sliding right to left over the last 300 ms or half the slot, whichever is
+ * shorter. The last visual of the final cycle stays on screen; a single visual
+ * has no transition and stretches to cover the audio when the track is longer
+ * than `delay`. Whenever the resulting video is longer than the audio (including
+ * partial final cycles), the audio loops from the start and is trimmed to the
+ * end of the video.
  *
  * Requires Node, Bun or Deno with filesystem/process access, FFprobe and FFmpeg
  * with libx264. Temporary files are removed on success and failure.
@@ -69,10 +74,11 @@ export async function buildAudioSliderVideo(
     }
   }
   const visuals = items.slice(0, -1);
-  const minimumFrames = Math.max(2, Math.ceil(options.delay * fps / 1000));
-  if (!Number.isSafeInteger(minimumFrames * visuals.length)) {
+  const slotFrames = Math.max(2, Math.ceil(options.delay * fps / 1000));
+  if (!Number.isSafeInteger(slotFrames * visuals.length)) {
     throw new PostfetchError(400, "delay produces an unsupported video duration");
   }
+  const ffmpegPath = options.ffmpegPath ?? "ffmpeg";
   const io = await nodeRuntime();
   const directory = await io.makeTempDir("postfetch-slider-");
   try {
@@ -86,7 +92,7 @@ export async function buildAudioSliderVideo(
     }
     if (clip) {
       const path = `${directory}/soundtrack.wav`;
-      const trimmed = await io.run(options.ffmpegPath ?? "ffmpeg", [
+      const trimmed = await io.run(ffmpegPath, [
         "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
         "-ss", String(clip.start), "-i", paths[visuals.length],
         ...(clip.duration === undefined ? [] : ["-t", String(clip.duration)]),
@@ -105,48 +111,83 @@ export async function buildAudioSliderVideo(
       throw new PostfetchError(500, `Audio slider duration probe failed: ${probe.stderr}`);
     }
     const audioDuration = readAudioDuration(probe.stdout);
-    const frames = Math.max(minimumFrames, Math.ceil(audioDuration * fps / visuals.length));
-    if (!Number.isSafeInteger(frames * visuals.length)) {
+    const singleVisual = visuals.length === 1;
+    const cycleFrames = singleVisual
+      ? Math.max(slotFrames, Math.ceil(audioDuration * fps))
+      : slotFrames * visuals.length;
+    const cycleSeconds = cycleFrames / fps;
+    const cycles = singleVisual
+      ? 1
+      : Math.max(1, Math.ceil((audioDuration - cycleRoundingEpsilon) / cycleSeconds));
+    const totalFrames = cycleFrames * cycles;
+    if (!Number.isSafeInteger(totalFrames)) {
       throw new PostfetchError(500, "Audio slider duration is too large");
     }
-    const seconds = frames / fps;
-    const transition = Math.min(0.3, seconds / 2);
-    const duration = seconds * visuals.length;
-    const args = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-filter_complex_threads", "1"];
-    for (const [index, item] of visuals.entries()) {
-      args.push(...(item.kind === "image" ? ["-loop", "1", "-framerate", String(fps)] : ["-stream_loop", "-1"]));
-      args.push("-i", paths[index]);
-    }
-    // If the track sets the duration, play it once and pad only the frame-rounding
-    // remainder; do not start the song again for a fraction of a second.
-    if (audioDuration < minimumFrames * visuals.length / fps) {
-      args.push("-stream_loop", "-1");
-    }
-    args.push("-i", paths[visuals.length]);
-    const filters = visuals.map((_, index) =>
-      `[${index}:v:0]setpts=PTS-STARTPTS,` +
-      `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,` +
-      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},` +
-      `format=yuv444p,trim=duration=${seconds + (index > 0 ? transition : 0)},setpts=PTS-STARTPTS,fps=${fps},settb=AVTB[v${index}]`,
-    );
-    let current = "v0";
-    for (let index = 1; index < visuals.length; index += 1) {
-      const next = `slide${index}`;
-      filters.push(`[${current}][v${index}]xfade=transition=slideleft:duration=${transition}:offset=${index * seconds - transition},fps=${fps},settb=AVTB[${next}]`);
-      current = next;
-    }
-    filters.push(`[${current}]format=yuv420p[outv]`);
-    filters.push(`[${visuals.length}:a:0]asetpts=PTS-STARTPTS,apad,atrim=duration=${duration}[outa]`);
+    const slotSeconds = singleVisual ? cycleSeconds : slotFrames / fps;
+    const transition = Math.min(0.3, slotSeconds / 2);
+    const duration = totalFrames / fps;
+    const loopAudio = audioDuration < duration - 1 / fps;
     const output = `${directory}/slideshow.mp4`;
-    args.push(
-      "-filter_complex", filters.join(";"), "-map", "[outv]", "-map", "[outa]",
-      "-t", String(duration), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-      "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", output,
-    );
-    const result = await io.run(options.ffmpegPath ?? "ffmpeg", args);
-    if (!result.success) {
-      throw new PostfetchError(500, `Audio slider video encoding failed: ${result.stderr}`);
+
+    if (cycles === 1) {
+      const args = buildVisualInputArgs(visuals, paths);
+      if (loopAudio) {
+        args.push("-stream_loop", "-1");
+      }
+      args.push("-i", paths[visuals.length]);
+      const filters = buildCycleFilters(visuals.length, width, height, slotSeconds, transition, false);
+      filters.push(`[${visuals.length}:a:0]asetpts=PTS-STARTPTS,apad,atrim=duration=${duration}[outa]`);
+      args.push(
+        "-filter_complex", filters.join(";"), "-map", "[outv]", "-map", "[outa]",
+        "-t", String(duration), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", output,
+      );
+      const result = await io.run(ffmpegPath, args);
+      if (!result.success) {
+        throw new PostfetchError(500, `Audio slider video encoding failed: ${result.stderr}`);
+      }
+    } else {
+      const loopCyclePath = `${directory}/loop.mp4`;
+      const finalCyclePath = `${directory}/final.mp4`;
+      for (const [cyclePath, wrapToFirst] of [[loopCyclePath, true], [finalCyclePath, false]] as const) {
+        const args = buildVisualInputArgs(visuals, paths);
+        const filters = buildCycleFilters(visuals.length, width, height, slotSeconds, transition, wrapToFirst);
+        args.push(
+          "-filter_complex", filters.join(";"), "-map", "[outv]",
+          "-frames:v", String(cycleFrames), "-an",
+          "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-bf", "0",
+          "-g", String(cycleFrames), "-keyint_min", String(cycleFrames), "-sc_threshold", "0",
+          "-video_track_timescale", "90000",
+          cyclePath,
+        );
+        const encoded = await io.run(ffmpegPath, args);
+        if (!encoded.success) {
+          throw new PostfetchError(500, `Audio slider video encoding failed: ${encoded.stderr}`);
+        }
+      }
+      const concatListPath = `${directory}/concat.txt`;
+      const concatEntries = [
+        ...Array.from({ length: cycles - 1 }, () => "file 'loop.mp4'"),
+        "file 'final.mp4'",
+      ].join("\n");
+      await io.writeFile(concatListPath, new TextEncoder().encode(`${concatEntries}\n`));
+      const muxArgs = [
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "concat", "-safe", "0", "-i", concatListPath,
+        ...(loopAudio ? ["-stream_loop", "-1"] : []),
+        "-i", paths[visuals.length],
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "copy",
+        "-af", `asetpts=PTS-STARTPTS,apad,atrim=duration=${duration}`,
+        "-c:a", "aac", "-b:a", "192k",
+        "-t", String(duration), "-movflags", "+faststart", output,
+      ];
+      const muxed = await io.run(ffmpegPath, muxArgs);
+      if (!muxed.success) {
+        throw new PostfetchError(500, `Audio slider video encoding failed: ${muxed.stderr}`);
+      }
     }
+
     const bytes = await io.readFile(output);
     if (bytes.length === 0) {
       throw new PostfetchError(500, "Audio slider video encoding produced an empty file");
@@ -155,6 +196,54 @@ export async function buildAudioSliderVideo(
   } finally {
     await io.removeDir(directory).catch(() => undefined);
   }
+}
+
+function buildVisualInputArgs(visuals: readonly MediaItem[], paths: readonly string[]): string[] {
+  const args = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-filter_complex_threads", "1"];
+  for (const [index, item] of visuals.entries()) {
+    args.push(...(item.kind === "image" ? ["-loop", "1", "-framerate", String(fps)] : ["-stream_loop", "-1"]));
+    args.push("-i", paths[index]);
+  }
+  return args;
+}
+
+function buildCycleFilters(
+  visualCount: number,
+  width: number,
+  height: number,
+  slotSeconds: number,
+  transition: number,
+  wrapToFirst: boolean,
+): string[] {
+  const filters: string[] = [];
+  for (let index = 0; index < visualCount; index += 1) {
+    const normalize =
+      `[${index}:v:0]setpts=PTS-STARTPTS,` +
+      `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,` +
+      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv444p`;
+    if (index === 0 && wrapToFirst) {
+      filters.push(
+        `${normalize},split=2[v0_a][v0_b]`,
+        `[v0_a]trim=duration=${slotSeconds},setpts=PTS-STARTPTS,fps=${fps},settb=AVTB[v0]`,
+        `[v0_b]trim=duration=${transition},setpts=PTS-STARTPTS,fps=${fps},settb=AVTB[v0_wrap]`,
+      );
+    } else {
+      const clipDuration = slotSeconds + (index > 0 ? transition : 0);
+      filters.push(`${normalize},trim=duration=${clipDuration},setpts=PTS-STARTPTS,fps=${fps},settb=AVTB[v${index}]`);
+    }
+  }
+  let current = "v0";
+  for (let index = 1; index < visualCount; index += 1) {
+    const next = `slide${index}`;
+    filters.push(`[${current}][v${index}]xfade=transition=slideleft:duration=${transition}:offset=${index * slotSeconds - transition},fps=${fps},settb=AVTB[${next}]`);
+    current = next;
+  }
+  if (wrapToFirst) {
+    filters.push(`[${current}][v0_wrap]xfade=transition=slideleft:duration=${transition}:offset=${visualCount * slotSeconds - transition},fps=${fps},settb=AVTB[wrap]`);
+    current = "wrap";
+  }
+  filters.push(`[${current}]format=yuv420p[outv]`);
+  return filters;
 }
 
 function readAudioDuration(stdout: string): number {

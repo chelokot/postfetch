@@ -36,15 +36,16 @@ set, and throws if the complete result cannot be produced. The legacy
 `(url, headers?, options?)` overload remains supported for non-remux downloads.
 
 `buildAudioSliderVideo(items, { delay: 3000 })` returns an MP4 `Blob` from one or
-more images/videos followed by exactly one audio item. `delay` is the minimum
-milliseconds per visual. The actual slot is the larger of that minimum and
-audio duration / visual count, rounded up to 30 fps (minimum two frames), so
-the complete audio plays. Slots include a right-to-left transition lasting up
-to 300 ms or half the slot. The last visual stays visible;
-a single visual has no transition. Total duration is visual count × computed
-slot duration. Videos loop or trim to fit and their own audio is discarded; the trailing
-audio loops and trims only when the minimum makes the slideshow longer than the
-track. Otherwise it plays once, padding the rounding remainder with silence.
+more images/videos followed by exactly one audio item. `delay` sets the
+milliseconds per visual, rounded up to 30 fps (minimum two frames). When there
+are multiple visuals and the audio is longer than one full cycle, visuals loop
+for enough whole cycles to cover the track. Slots include a right-to-left
+transition lasting up to 300 ms or half the slot, including the wrap back to the
+first visual between cycles. The last visual of the final cycle stays visible; a
+single visual has no transition and stretches to cover longer audio. Videos loop
+or trim to fit and their own audio is discarded; whenever the video is longer
+than the audio (including partial final cycles), the trailing audio loops from
+the start and trims to the end of the video.
 The default 720×1280 canvas preserves
 aspect ratio with black padding. `AudioSliderVideoOptions` supports `width` and
 `height` (positive even integers), `fetch`, `ffmpegPath`, and `ffprobePath`. Requires
