@@ -1,5 +1,5 @@
 import { download, type DownloadOptions } from "./download";
-import { PostfetchError, type MediaItem } from "./internal";
+import { PostfetchError, validClip, type MediaItem } from "./internal";
 import { nodeRuntime } from "./mp4-remux";
 
 /** Options for {@link buildAudioSliderVideo}. Requires a local FFmpeg binary. */
@@ -62,8 +62,7 @@ export async function buildAudioSliderVideo(
     throw new PostfetchError(400, "delay must be a positive finite number of milliseconds");
   }
   const clip = items.at(-1)?.clip;
-  if (clip && (!Number.isFinite(clip.start) || clip.start < 0 ||
-      (clip.duration !== undefined && (!Number.isFinite(clip.duration) || clip.duration <= 0)))) {
+  if (clip && !validClip(clip)) {
     throw new PostfetchError(400, "Audio clip must have a non-negative finite start and a positive finite duration");
   }
   const width = options.width ?? 720;

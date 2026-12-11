@@ -35,6 +35,7 @@ export {
 export { PostfetchError } from "./internal";
 export type {
   InstagramExtra,
+  MediaClip,
   MediaItem,
   MediaKind,
   PinterestExtra,

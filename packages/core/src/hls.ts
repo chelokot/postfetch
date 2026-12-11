@@ -1,5 +1,5 @@
 import { concat } from "./isobmff";
-import { readBody, type Net } from "./internal";
+import { readBody, type Net, type SegmentedStream } from "./internal";
 import { packedAacToMp4 } from "./packed-aac";
 
 // HLS support for the fMP4/CMAF playlists reddit-style muxing already covers:
@@ -7,7 +7,8 @@ import { packedAacToMp4 } from "./packed-aac";
 // one CMAF file). Packed AAC audio is also packaged into fMP4 for merging with
 // YouTube's HLS video. No MPEG-TS demuxing is involved.
 
-type Segment = { url: string; range: { length: number; offset: number } | null };
+// Init segments (EXT-X-MAP) carry no duration; media segments carry their EXTINF.
+type Segment = { url: string; range: { length: number; offset: number } | null; duration: number | null };
 
 export type HlsVariant = { width: number; height: number; bandwidth: number; url: string; audioGroup: string | null; codecs?: string };
 export type HlsMaster = { variants: HlsVariant[]; audio: Record<string, string> };
@@ -54,6 +55,11 @@ export function parseMaster(text: string, baseUrl: string, options: { preferOrig
 }
 
 export async function assembleHls(net: Net, playlistUrl: string, headers: HeadersInit): Promise<Uint8Array> {
+  const stream = await hlsStream(net, playlistUrl, headers);
+  return stream.fetch({ first: 0, last: stream.spans.length - 1 });
+}
+
+export async function hlsStream(net: Net, playlistUrl: string, headers: HeadersInit): Promise<SegmentedStream> {
   const text = await readBody(net, playlistUrl, { headers }, async (response) => {
     if (!response.ok) {
       throw new Error(`HLS playlist failed: ${response.status}`);
@@ -61,16 +67,32 @@ export async function assembleHls(net: Net, playlistUrl: string, headers: Header
     return response.text();
   });
   const segments = mediaSegments(text, playlistUrl);
-  if (segments.length === 0) {
+  let time = 0;
+  const spans = segments.flatMap((segment) => {
+    if (segment.duration === null) {
+      return [];
+    }
+    const span = { segment, start: time, end: time + segment.duration };
+    time = span.end;
+    return [span];
+  });
+  if (spans.length === 0) {
     throw new Error("HLS playlist has no segments");
   }
-  const bytes = await fetchSegments(net, segments, headers);
-  return packedAacToMp4(bytes) ?? concat(bytes);
+  return {
+    spans,
+    fetch: async ({ first, last }) => {
+      const media = new Set(spans.slice(first, last + 1).map((span) => span.segment));
+      const bytes = await fetchSegments(net, segments.filter((segment) => segment.duration === null || media.has(segment)), headers);
+      return packedAacToMp4(bytes) ?? concat(bytes);
+    },
+  };
 }
 
 function mediaSegments(text: string, baseUrl: string): Segment[] {
   const segments: Segment[] = [];
   let pendingRange: { length: number; offset: number } | null = null;
+  let pendingDuration = 0;
   let nextOffset = 0;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
@@ -78,15 +100,18 @@ function mediaSegments(text: string, baseUrl: string): Segment[] {
       const uri = line.match(/URI="([^"]+)"/)?.[1];
       if (uri) {
         const range = byteRange(line.match(/BYTERANGE="([^"]+)"/)?.[1], nextOffset);
-        segments.push({ url: new URL(uri, baseUrl).href, range });
+        segments.push({ url: new URL(uri, baseUrl).href, range, duration: null });
         nextOffset = range ? range.offset + range.length : nextOffset;
       }
+    } else if (line.startsWith("#EXTINF:")) {
+      pendingDuration = Number.parseFloat(line.slice("#EXTINF:".length)) || 0;
     } else if (line.startsWith("#EXT-X-BYTERANGE:")) {
       pendingRange = byteRange(line.slice("#EXT-X-BYTERANGE:".length), nextOffset);
       nextOffset = pendingRange ? pendingRange.offset + pendingRange.length : nextOffset;
     } else if (line.length > 0 && !line.startsWith("#")) {
-      segments.push({ url: new URL(line, baseUrl).href, range: pendingRange });
+      segments.push({ url: new URL(line, baseUrl).href, range: pendingRange, duration: pendingDuration });
       pendingRange = null;
+      pendingDuration = 0;
     }
   }
   return segments;

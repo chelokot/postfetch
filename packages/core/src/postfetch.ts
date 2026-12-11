@@ -1,4 +1,4 @@
-import { asUrl, createNet, PostfetchError, type MediaItem, type Platform, type PostfetchResult, type ResolveContext } from "./internal";
+import { asUrl, createNet, PostfetchError, validClip, type MediaClip, type MediaItem, type Platform, type PostfetchResult, type ResolveContext } from "./internal";
 import { resolveFacebook } from "./facebook";
 import { resolveInstagram } from "./instagram";
 import { resolveLinkedin } from "./linkedin";
@@ -33,6 +33,13 @@ export type PostfetchOptions = {
    * the normal result is returned unchanged.
    */
   tryMaxBytes?: number;
+  /**
+   * Time window in seconds to download from a YouTube video. It is clamped to
+   * the video and returned as {@link MediaItem.clip}; download helpers then fetch
+   * only the fragments covering it, and `tryMaxBytes` sizes the window rather
+   * than the whole video.
+   */
+  clip?: MediaClip;
 };
 
 /**
@@ -65,16 +72,20 @@ export async function postfetch(url: string, options: PostfetchOptions = {}): Pr
   if (options.tryMaxBytes !== undefined && (!Number.isSafeInteger(options.tryMaxBytes) || options.tryMaxBytes <= 0)) {
     throw new PostfetchError(400, "tryMaxBytes must be a positive integer");
   }
+  if (options.clip !== undefined && !validClip(options.clip)) {
+    throw new PostfetchError(400, "clip must have a non-negative finite start and a positive finite duration");
+  }
   const context: ResolveContext = {
     net: createNet(options.fetch ?? globalThis.fetch),
     languages: options.languages === undefined ? undefined : normalizeLanguages(options.languages),
     comments: options.comments,
     preferredWidth: options.preferredWidth ?? 720,
     tryMaxBytes: options.tryMaxBytes,
+    clip: options.clip,
     url: trimmed,
   };
   const result = await resolve(context);
-  return options.tryMaxBytes === undefined || result.platform === "twitter"
+  return options.tryMaxBytes === undefined || options.clip !== undefined || result.platform === "twitter"
     ? result
     : trySmaller(context, result, options.tryMaxBytes);
 }

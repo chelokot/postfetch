@@ -15,6 +15,7 @@ import {
   type Net,
   type PostfetchResult,
   type MediaItem,
+  type MediaClip,
 } from "./internal";
 import { parseMaster } from "./hls";
 
@@ -56,7 +57,8 @@ export async function resolveYoutube(input: ResolveContext): Promise<PostfetchRe
       "x-youtube-client-name": "92",
       "x-youtube-client-version": iosProducerClient.clientVersion,
     });
-    const streams = selectStreams(payload, input.preferredWidth, input.tryMaxBytes);
+    const sizing = clipSizing(input, lengthSeconds(payload));
+    const streams = selectStreams(payload, input.preferredWidth, sizing.tryMaxBytes);
     if (!streams) {
       throw new Error("YouTube mp4 stream not found");
     }
@@ -64,7 +66,7 @@ export async function resolveYoutube(input: ResolveContext): Promise<PostfetchRe
     // Check the actual GET and cancel its body: HEAD/Range probes can succeed
     // even when YouTube rejects the full download.
     await Promise.all([streams.video, streams.audio].filter((url): url is string => url !== null).map((url) => probeStream(input.net, url, headers)));
-    return youtubeResult(id, payload, streams, headers);
+    return youtubeResult(id, payload, streams, headers, sizing.clip);
   } catch (primaryError) {
     try {
       return await resolveVisionOs(input, id);
@@ -120,6 +122,7 @@ function youtubeResult(
   payload: unknown,
   streams: { video: string; audio: string | null; hls?: boolean },
   headers: HeadersInit,
+  clip: MediaClip | undefined,
 ): PostfetchResult {
   const title = object(payload) && object(payload.videoDetails) ? string(payload.videoDetails.title) : null;
   const media: MediaItem = {
@@ -132,8 +135,28 @@ function youtubeResult(
     url: streams.video,
     ...(streams.hls ? { hls: true } : {}),
     ...(streams.audio ? { audio: { headers, url: streams.audio } } : {}),
+    ...(clip ? { clip } : {}),
   };
   return { archiveFilename: filename(`youtube_${id}.zip`), comments: [], id, items: [media], metadata: youtubeMetadata(payload), platform: "youtube" };
+}
+
+// A requested window is clamped to the video, and the byte cap is scaled to the
+// whole-video size whose proportional share fits it, so renditions are ranked
+// by what the clip will weigh rather than what the full video would.
+function clipSizing(input: ResolveContext, duration: number | undefined): { clip: MediaClip | undefined; tryMaxBytes: number | undefined } {
+  if (!input.clip || !duration) {
+    return { clip: input.clip, tryMaxBytes: input.tryMaxBytes };
+  }
+  const start = Math.min(input.clip.start, duration);
+  const end = input.clip.duration === undefined ? duration : Math.min(start + input.clip.duration, duration);
+  if (end <= start) {
+    return { clip: undefined, tryMaxBytes: input.tryMaxBytes };
+  }
+  const clip = { start, duration: end - start };
+  return {
+    clip,
+    tryMaxBytes: input.tryMaxBytes === undefined ? undefined : Math.floor(input.tryMaxBytes * duration / clip.duration),
+  };
 }
 
 async function probeStream(net: Net, url: string, headers: HeadersInit): Promise<void> {
@@ -176,10 +199,11 @@ async function resolveVisionOs(input: ResolveContext, id: string): Promise<Postf
   );
   const byPreference = (left: typeof eligible[number], right: typeof eligible[number]) =>
     Math.abs(left.width - input.preferredWidth) - Math.abs(right.width - input.preferredWidth) || right.bandwidth - left.bandwidth;
-  const durationSeconds = object(payload) && object(payload.videoDetails) ? count(payload.videoDetails.lengthSeconds) : undefined;
+  const durationSeconds = lengthSeconds(payload);
+  const sizing = clipSizing(input, durationSeconds);
   let variants = [...eligible].sort(byPreference);
-  if (input.tryMaxBytes !== undefined && durationSeconds !== undefined && durationSeconds > 0 && eligible.length > 0) {
-    const fitting = eligible.filter((variant) => variant.bandwidth > 0 && (variant.bandwidth * durationSeconds) / 8 <= input.tryMaxBytes!);
+  if (sizing.tryMaxBytes !== undefined && durationSeconds !== undefined && durationSeconds > 0 && eligible.length > 0) {
+    const fitting = eligible.filter((variant) => variant.bandwidth > 0 && (variant.bandwidth * durationSeconds) / 8 <= sizing.tryMaxBytes!);
     variants = fitting.length > 0
       ? fitting.sort(byPreference)
       : [...eligible].sort((left, right) => left.bandwidth - right.bandwidth || left.width - right.width);
@@ -195,7 +219,11 @@ async function resolveVisionOs(input: ResolveContext, id: string): Promise<Postf
   if (!(await playlist.text()).includes("#EXT-X-MAP:")) {
     throw new Error("YouTube HLS video is not fragmented MP4");
   }
-  return youtubeResult(id, payload, { video: variant.url, audio: master.audio[variant.audioGroup], hls: true }, headers);
+  return youtubeResult(id, payload, { video: variant.url, audio: master.audio[variant.audioGroup], hls: true }, headers, sizing.clip);
+}
+
+function lengthSeconds(payload: unknown): number | undefined {
+  return object(payload) && object(payload.videoDetails) ? count(payload.videoDetails.lengthSeconds) : undefined;
 }
 
 export function youtubeMetadata(payload: unknown): PostMetadata & { extra?: YoutubeExtra } {

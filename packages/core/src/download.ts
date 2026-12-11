@@ -1,8 +1,10 @@
-import { assembleHls } from "./hls";
-import { createNet, PostfetchError, readBody, type MediaItem, type Net, type PostfetchResult } from "./internal";
+import { dashStream } from "./dash";
+import { assembleHls, hlsStream } from "./hls";
+import { clipRange, createNet, PostfetchError, readBody, type MediaClip, type MediaItem, type Net, type PostfetchResult, type SegmentedStream } from "./internal";
 import { concat } from "./isobmff";
 import { prepareMp4 } from "./mp4-remux";
 import { mergeAudioVideo } from "./remux";
+import { trimFragments } from "./trim";
 import { zip } from "./zip";
 
 // YouTube GVS throttles open-ended GETs and >10 MiB range requests to playback
@@ -252,6 +254,9 @@ async function archiveResponse(result: PostfetchResult, options: DownloadOptions
 }
 
 async function itemBytes(net: Net, item: MediaItem): Promise<Uint8Array> {
+  if (item.clip && (item.hls || item.audio)) {
+    return clipBytes(net, item, item.clip);
+  }
   if (item.hls) {
     const video = await assembleHls(net, item.url, item.headers);
     if (item.audio) {
@@ -265,6 +270,33 @@ async function itemBytes(net: Net, item: MediaItem): Promise<Uint8Array> {
   return fetchBytes(net, item.url, item.headers);
 }
 
+// A clip takes the video fragments covering the window, then the audio covering
+// exactly those, trimmed to the same span so both tracks start and end together.
+async function clipBytes(net: Net, item: MediaItem, clip: MediaClip): Promise<Uint8Array> {
+  const open = (url: string, headers: HeadersInit) => item.hls ? hlsStream(net, url, headers) : indexedStream(net, url, headers);
+  const [video, audio] = await Promise.all([
+    open(item.url, item.headers),
+    item.audio ? open(item.audio.url, item.audio.headers) : null,
+  ]);
+  const videoRange = clipRange(video.spans, clip);
+  if (!audio) {
+    return video.fetch(videoRange);
+  }
+  const start = video.spans[videoRange.first].start;
+  const duration = video.spans[videoRange.last].end - start;
+  const audioRange = clipRange(audio.spans, { start, duration });
+  const [videoBytes, audioBytes] = await Promise.all([video.fetch(videoRange), audio.fetch(audioRange)]);
+  return mergeAudioVideo(videoBytes, trimFragments(audioBytes, start - audio.spans[audioRange.first].start, duration));
+}
+
+function indexedStream(net: Net, url: string, headers: HeadersInit): Promise<SegmentedStream> {
+  const totalBytes = youtubeRangeLength(url);
+  if (totalBytes === null) {
+    throw new PostfetchError(400, "clips need a fragment-indexed stream");
+  }
+  return dashStream((from, to) => fetchYoutubeRange(net, url, headers, from, to), totalBytes);
+}
+
 // A muxed item's two streams are fetched in parallel and merged in a single pass.
 async function mergedBytes(net: Net, item: MediaItem, audio: NonNullable<MediaItem["audio"]>): Promise<Uint8Array> {
   const [video, audioBytes] = await Promise.all([
@@ -276,16 +308,19 @@ async function mergedBytes(net: Net, item: MediaItem, audio: NonNullable<MediaIt
 
 async function fetchBytes(net: Net, url: string, headers: HeadersInit): Promise<Uint8Array> {
   const totalBytes = youtubeRangeLength(url);
-  if (totalBytes !== null) {
-    const separator = url.includes("?") ? "&" : "?";
-    const chunks: Uint8Array[] = [];
-    for (let offset = 0; offset < totalBytes; offset += YOUTUBE_RANGE_CHUNK_BYTES) {
-      const end = Math.min(offset + YOUTUBE_RANGE_CHUNK_BYTES - 1, totalBytes - 1);
-      chunks.push(await fetchSingleBytes(net, `${url}${separator}range=${offset}-${end}`, headers));
-    }
-    return chunks.length === 1 ? chunks[0] : concat(chunks);
+  return totalBytes === null
+    ? fetchSingleBytes(net, url, headers)
+    : fetchYoutubeRange(net, url, headers, 0, totalBytes - 1);
+}
+
+async function fetchYoutubeRange(net: Net, url: string, headers: HeadersInit, from: number, to: number): Promise<Uint8Array> {
+  const separator = url.includes("?") ? "&" : "?";
+  const chunks: Uint8Array[] = [];
+  for (let offset = from; offset <= to; offset += YOUTUBE_RANGE_CHUNK_BYTES) {
+    const end = Math.min(offset + YOUTUBE_RANGE_CHUNK_BYTES - 1, to);
+    chunks.push(await fetchSingleBytes(net, `${url}${separator}range=${offset}-${end}`, headers));
   }
-  return fetchSingleBytes(net, url, headers);
+  return chunks.length === 1 ? chunks[0] : concat(chunks);
 }
 
 async function fetchSingleBytes(net: Net, url: string, headers: HeadersInit): Promise<Uint8Array> {

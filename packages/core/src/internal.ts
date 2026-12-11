@@ -14,11 +14,14 @@ export type MediaItem = {
    */
   audio?: { headers: HeadersInit; url: string };
   /**
-   * Playback segment in seconds when this audio item is a slideshow soundtrack.
-   * Download helpers return the source file; buildAudioSliderVideo trims this
-   * segment before measuring or looping it. Omitted duration plays to the end.
+   * The time window in seconds that matters for this item. Omitted duration
+   * runs to the end. For a muxed or HLS item, download helpers fetch only the
+   * fragments covering the window: the video starts on the keyframe at or before
+   * it and ends on the next fragment boundary, and the audio is trimmed to that
+   * same span. Other sources are returned whole: a slideshow
+   * soundtrack is trimmed by buildAudioSliderVideo before it is measured or looped.
    */
-  clip?: { start: number; duration?: number };
+  clip?: MediaClip;
   /** Suggested download filename. */
   filename: string;
   /** Headers required to fetch {@link MediaItem.url} from the CDN. */
@@ -43,6 +46,37 @@ export type MediaItem = {
   /** Direct CDN URL of the media. */
   url: string;
 };
+
+/** A time window in seconds; an omitted duration runs to the end. */
+export type MediaClip = { start: number; duration?: number };
+
+/** A stream addressable by time: its spans in order and a fetch for any contiguous run of them. */
+export type SegmentedStream = {
+  spans: TimeSpan[];
+  /** Bytes of a playable file holding the init data and the spans `first..last`. */
+  fetch(range: SpanRange): Promise<Uint8Array>;
+};
+
+export type TimeSpan = { start: number; end: number };
+
+/** Inclusive indexes into a span list. */
+export type SpanRange = { first: number; last: number };
+
+export function validClip(clip: MediaClip): boolean {
+  return Number.isFinite(clip.start) && clip.start >= 0 &&
+    (clip.duration === undefined || (Number.isFinite(clip.duration) && clip.duration > 0));
+}
+
+/**
+ * The contiguous spans covering a clip: from the last span starting at or before
+ * the window to the first span reaching its end. Never empty for non-empty spans.
+ */
+export function clipRange(spans: TimeSpan[], clip: MediaClip): SpanRange {
+  const end = clip.duration === undefined ? Infinity : clip.start + clip.duration;
+  const first = Math.max(0, spans.findLastIndex((span) => span.start <= clip.start));
+  const last = spans.findIndex((span, index) => index >= first && span.end >= end);
+  return { first, last: last < 0 ? spans.length - 1 : last };
+}
 
 /** The author of a post, normalized across platforms. */
 export type PostAuthor = {
@@ -257,6 +291,8 @@ export type ResolveContext = {
   comments?: number;
   /** Requested soft byte cap, for resolvers that can rank exact rendition sizes. */
   tryMaxBytes?: number;
+  /** Requested time window, for resolvers whose streams are fragment-addressable. */
+  clip?: MediaClip;
   url: string;
 };
 

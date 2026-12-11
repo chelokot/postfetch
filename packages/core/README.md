@@ -60,7 +60,7 @@ const blob = await buildAudioSliderVideo(result.items, { delay: 3000 });
 form.append("video", blob, "slideshow.mp4");
 ```
 
-- `PostfetchOptions` — `{ fetch?: typeof fetch; preferredWidth?: number; tryMaxBytes?: number; languages?: string[]; comments?: number }`. `tryMaxBytes` is a soft byte cap. X probes every MP4 variant and selects the highest-quality complete result that fits, falling back to its smallest variants when none do. Other platforms return a smaller available rendition when possible and otherwise keep the normal result. Inject `fetch` to unit-test resolvers offline.
+- `PostfetchOptions` — `{ fetch?: typeof fetch; preferredWidth?: number; tryMaxBytes?: number; languages?: string[]; comments?: number; clip?: { start: number; duration?: number } }`. `tryMaxBytes` is a soft byte cap. X probes every MP4 variant and selects the highest-quality complete result that fits, falling back to its smallest variants when none do. Other platforms return a smaller available rendition when possible and otherwise keep the normal result. `clip` is a YouTube time window in seconds: it is clamped to the video, renditions are sized by the window, and downloads fetch only the fragments covering it, with audio trimmed to the video's keyframe-aligned span. Inject `fetch` to unit-test resolvers offline.
 - Every request rotates a consistent browser/app fingerprint, so a fixed user-agent never gets the whole fleet blocked.
 - No runtime dependencies, no `yt-dlp`, no cookies. `ffmpeg` is only used when
   `downloadBlob(..., { remux: true })` or `buildAudioSliderVideo` is requested.

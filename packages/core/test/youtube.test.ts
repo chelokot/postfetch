@@ -273,6 +273,43 @@ describe("YouTube client fallback", () => {
     expect(result.items[0].audio?.url).toBe("https://cdn.test/direct-audio-low.m4a");
   });
 
+  test("clamps a clip to the video and sizes renditions by the clip, not the whole video", async () => {
+    const stub = youtubeFetch({
+      audioFormats: [
+        { url: "https://cdn.test/direct-audio-high.m4a", mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000, contentLength: "24000000" },
+        { url: "https://cdn.test/direct-audio-low.m4a", mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 48000, contentLength: "9000000" },
+        { url: "https://cdn.test/direct-video-1080.mp4", mimeType: 'video/mp4; codecs="avc1.640028"', width: 1920, contentLength: "300000000" },
+        { url: "https://cdn.test/direct-video-480.mp4", mimeType: 'video/mp4; codecs="avc1.4d401f"', width: 854, contentLength: "28000000" },
+      ],
+    });
+    const withLength = (async (input: string | URL | Request, init?: RequestInit) => {
+      const response = await stub.fetch(input, init);
+      if (!String(input).includes("/youtubei/v1/player")) return response;
+      const json = await response.json();
+      json.videoDetails.lengthSeconds = "600";
+      return Response.json(json);
+    }) as typeof globalThis.fetch;
+    const options = { fetch: withLength, preferredWidth: 1920, tryMaxBytes: 50_000_000 };
+
+    const whole = await postfetch(url, options);
+    expect(whole.items[0].url).toBe("https://cdn.test/direct-video-480.mp4");
+    expect(whole.items[0].clip).toBeUndefined();
+
+    const clipped = await postfetch(url, { ...options, clip: { start: 540, duration: 120 } });
+    expect(clipped.items[0].url).toBe("https://cdn.test/direct-video-1080.mp4");
+    expect(clipped.items[0].audio?.url).toBe("https://cdn.test/direct-audio-high.m4a");
+    expect(clipped.items[0].clip).toEqual({ start: 540, duration: 60 });
+
+    const pastEnd = await postfetch(url, { ...options, clip: { start: 900, duration: 60 } });
+    expect(pastEnd.items[0].clip).toBeUndefined();
+  });
+
+  test("rejects malformed clips", async () => {
+    for (const clip of [{ start: -1 }, { start: Number.NaN }, { start: 0, duration: 0 }]) {
+      await expect(postfetch(url, { ...youtubeFetch(), clip })).rejects.toThrow("clip must have");
+    }
+  });
+
   test("honors tryMaxBytes for visionOS HLS variants and picks smallest when none fit peak bandwidth", async () => {
     const longManifest = [
       "#EXTM3U",
