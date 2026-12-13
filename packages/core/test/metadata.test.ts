@@ -71,8 +71,17 @@ describe("twitter metadata", () => {
   });
 
   test("honors blue verification when legacy verified is explicitly false", () => {
-    const blue = twitterMetadata({ text: "hi", user: { screen_name: "kingincrisis", verified: false, is_blue_verified: true } });
+    const blue = twitterMetadata({
+      text: "hi",
+      user: {
+        screen_name: "kingincrisis",
+        verified: false,
+        is_blue_verified: true,
+        profile_image_url_https: "https://pbs.twimg.com/profile_images/1/abc_normal.jpg",
+      },
+    });
     expect(blue.author?.verified).toBe(true);
+    expect(blue.author?.avatar).toBe("https://pbs.twimg.com/profile_images/1/abc_200x200.jpg");
     const neither = twitterMetadata({ text: "hi", user: { screen_name: "plain", verified: false, is_blue_verified: false } });
     expect(neither.author?.verified).toBe(false);
     const legacy = twitterMetadata({ text: "hi", user: { screen_name: "legacy", verified: true, is_blue_verified: false } });

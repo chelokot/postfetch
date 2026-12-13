@@ -99,6 +99,13 @@ export function threadsMetadata(media: Json, seen = new Set<string>()): PostMeta
     };
   }
 
+  const rawAvatar = user ? string(user.profile_pic_url) : null;
+  const avatarUrl = rawAvatar ? asUrl(rawAvatar) : null;
+  const avatar =
+    avatarUrl && (avatarUrl.protocol === "https:" || avatarUrl.protocol === "http:")
+      ? avatarUrl.href
+      : undefined;
+
   return {
     text: threadsCaption(media),
     author: user
@@ -106,6 +113,7 @@ export function threadsMetadata(media: Json, seen = new Set<string>()): PostMeta
           handle: string(user.username) ?? undefined,
           name: string(user.full_name) ?? undefined,
           verified: bool(user.is_verified),
+          ...(avatar && { avatar }),
         }
       : undefined,
     createdAt: isoFromEpochSeconds(media.taken_at),

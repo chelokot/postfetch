@@ -86,6 +86,8 @@ export type PostAuthor = {
   name?: string;
   /** Whether the account is verified, where the platform reports it. */
   verified?: boolean;
+  /** Profile image URL, where the platform exposes one. */
+  avatar?: string;
 };
 
 /**

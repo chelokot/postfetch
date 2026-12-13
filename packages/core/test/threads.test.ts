@@ -38,7 +38,7 @@ describe("threads resolver", () => {
                       media_type: 2,
                       like_count: 2512,
                       caption: { text: "Hello from Threads!" },
-                      user: { username: "maksym.trach", full_name: "Maksym Trach", is_verified: true },
+                      user: { username: "maksym.trach", full_name: "Maksym Trach", is_verified: true, profile_pic_url: "https://cdn.test/avatar.jpg" },
                       video_versions: [
                         { type: 101, url: "https://cdn.test/video-720.mp4", width: 720, height: 1280 },
                         { type: 102, url: "https://cdn.test/video-360.mp4", width: 360, height: 640 },
@@ -95,7 +95,7 @@ describe("threads resolver", () => {
     ]);
     expect(result.metadata).toEqual({
       text: "Hello from Threads!",
-      author: { handle: "maksym.trach", name: "Maksym Trach", verified: true },
+      author: { handle: "maksym.trach", name: "Maksym Trach", verified: true, avatar: "https://cdn.test/avatar.jpg" },
       createdAt: "2026-11-26T21:50:01.000Z",
       likeCount: 2512,
       commentCount: 113,

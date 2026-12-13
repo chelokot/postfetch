@@ -66,8 +66,15 @@ function twitterVerified(user: Json): boolean | undefined {
   return legacy === true || blue === true ? true : (legacy ?? blue);
 }
 
+function twitterAvatar(value: unknown): string | undefined {
+  const raw = string(value);
+  if (!raw || !isHttpUrl(raw)) return undefined;
+  return raw.replace(/_normal(\.[a-z0-9]+(?:\?.*)?)$/i, "_200x200$1");
+}
+
 export function twitterMetadata(tweet: Json): PostMetadata & { extra?: TwitterExtra } {
   const user = object(tweet.user) ? tweet.user : null;
+  const avatar = user ? twitterAvatar(user.profile_image_url_https) : undefined;
   const extra: TwitterExtra = {};
   const lang = string(tweet.lang);
   if (lang) {
@@ -97,6 +104,7 @@ export function twitterMetadata(tweet: Json): PostMetadata & { extra?: TwitterEx
           handle: string(user.screen_name) ?? undefined,
           name: string(user.name) ?? undefined,
           verified: twitterVerified(user),
+          ...(avatar && { avatar }),
         }
       : undefined,
     createdAt: isoFromDateString(tweet.created_at),
@@ -329,6 +337,7 @@ function normalizeFxTweet(tweet: Json): Json {
           screen_name: string(authorObj.screen_name),
           name: string(authorObj.name),
           verified: verification ? bool(verification.verified) : undefined,
+          profile_image_url_https: string(authorObj.avatar_url),
         }
       : undefined,
     mediaDetails: normalizeFxMedia(tweet),
@@ -368,6 +377,7 @@ function normalizeVxTweet(tweet: Json): Json {
       ? {
           screen_name: string(tweet.user_screen_name),
           name: string(tweet.user_name),
+          profile_image_url_https: string(tweet.user_profile_image_url),
         }
       : undefined,
     mediaDetails,
@@ -619,6 +629,7 @@ async function twitterComments(input: ResolveContext, id: string, tweet: Json): 
 function twitterComment(reply: Json, id: string): PostComment {
   const author = object(reply.author) ? reply.author : {};
   const verification = object(author.verification) ? author.verification : {};
+  const avatar = twitterAvatar(author.avatar_url);
   const media = object(reply.media) && Array.isArray(reply.media.all) ? reply.media.all.filter(object) : [];
   const items: MediaItem[] = media.flatMap((entry, index) => {
     const url = string(entry.url);
@@ -644,6 +655,7 @@ function twitterComment(reply: Json, id: string): PostComment {
         handle: string(author.screen_name) ?? undefined,
         name: string(author.name) ?? undefined,
         verified: bool(verification.verified),
+        ...(avatar && { avatar }),
       },
       createdAt: isoFromDateString(reply.created_at),
       likeCount: count(reply.likes),

@@ -358,7 +358,7 @@ describe("twitter tombstone fallback", () => {
             possibly_sensitive: true,
             created_timestamp: 1700000000,
             likes: 12,
-            author: { screen_name: "outer", name: "Outer", verification: { verified: true } },
+            author: { screen_name: "outer", name: "Outer", verification: { verified: true }, avatar_url: "https://pbs.twimg.com/profile_images/2/outer_200x200.jpg" },
             media: {
               all: [{
                 type: "video",
@@ -385,7 +385,11 @@ describe("twitter tombstone fallback", () => {
       expect.objectContaining({ id: "100", kind: "video", url: "https://video.twimg.com/high.mp4" }),
       expect.objectContaining({ id: "90", kind: "image", url: "https://pbs.twimg.com/quoted.jpg?name=orig" }),
     ]);
-    expect(result.metadata).toMatchObject({ text: "Sensitive video", nsfw: true, author: { handle: "outer", verified: true } });
+    expect(result.metadata).toMatchObject({
+      text: "Sensitive video",
+      nsfw: true,
+      author: { handle: "outer", verified: true, avatar: "https://pbs.twimg.com/profile_images/2/outer_200x200.jpg" },
+    });
   });
 
   test("falls back to VxTwitter when FxTwitter returns 404", async () => {
