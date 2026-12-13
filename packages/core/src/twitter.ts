@@ -60,6 +60,12 @@ export async function resolveTwitter(input: ResolveContext): Promise<PostfetchRe
   return { archiveFilename: filename(`twitter_${id}.zip`), comments: await twitterComments(input, id, tweet), id, items, metadata: twitterMetadata(tweet), platform: "twitter" };
 }
 
+function twitterVerified(user: Json): boolean | undefined {
+  const legacy = bool(user.verified);
+  const blue = bool(user.is_blue_verified);
+  return legacy === true || blue === true ? true : (legacy ?? blue);
+}
+
 export function twitterMetadata(tweet: Json): PostMetadata & { extra?: TwitterExtra } {
   const user = object(tweet.user) ? tweet.user : null;
   const extra: TwitterExtra = {};
@@ -90,7 +96,7 @@ export function twitterMetadata(tweet: Json): PostMetadata & { extra?: TwitterEx
       ? {
           handle: string(user.screen_name) ?? undefined,
           name: string(user.name) ?? undefined,
-          verified: bool(user.verified) ?? bool(user.is_blue_verified),
+          verified: twitterVerified(user),
         }
       : undefined,
     createdAt: isoFromDateString(tweet.created_at),
@@ -302,6 +308,7 @@ function normalizeFxMedia(tweet: Json): Json[] {
 
 function normalizeFxTweet(tweet: Json): Json {
   const authorObj = object(tweet.author) ? tweet.author : null;
+  const verification = authorObj && object(authorObj.verification) ? authorObj.verification : null;
   const quote = object(tweet.quote) ? tweet.quote : null;
   const rawText = object(tweet.raw_text) ? string(tweet.raw_text.text) : null;
   const text = rawText ?? string(tweet.text);
@@ -321,6 +328,7 @@ function normalizeFxTweet(tweet: Json): Json {
       ? {
           screen_name: string(authorObj.screen_name),
           name: string(authorObj.name),
+          verified: verification ? bool(verification.verified) : undefined,
         }
       : undefined,
     mediaDetails: normalizeFxMedia(tweet),

@@ -69,6 +69,15 @@ describe("twitter metadata", () => {
     expect(meta.likeCount).toBeUndefined();
     expect(meta.shareCount).toBeUndefined();
   });
+
+  test("honors blue verification when legacy verified is explicitly false", () => {
+    const blue = twitterMetadata({ text: "hi", user: { screen_name: "kingincrisis", verified: false, is_blue_verified: true } });
+    expect(blue.author?.verified).toBe(true);
+    const neither = twitterMetadata({ text: "hi", user: { screen_name: "plain", verified: false, is_blue_verified: false } });
+    expect(neither.author?.verified).toBe(false);
+    const legacy = twitterMetadata({ text: "hi", user: { screen_name: "legacy", verified: true, is_blue_verified: false } });
+    expect(legacy.author?.verified).toBe(true);
+  });
 });
 
 describe("tiktok metadata", () => {
