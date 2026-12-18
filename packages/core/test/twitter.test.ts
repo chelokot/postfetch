@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { tweetId, twitterMetadata } from "../src/twitter";
+import { syndicationUrl, tweetId, twitterMetadata } from "../src/twitter";
 import { downloadBlob, postfetch } from "../src/index";
 
 describe("twitter website preview images", () => {
@@ -411,5 +411,55 @@ describe("twitter tombstone fallback", () => {
     const result = await postfetch("https://x.com/vx/status/200", { fetch: injectedFetch });
     expect(result.items).toEqual([expect.objectContaining({ kind: "image", url: "https://pbs.twimg.com/vx.jpg?name=orig" })]);
     expect(result.metadata?.author?.handle).toBe("vx");
+  });
+
+  test("falls back to FxTwitter when syndication rejects with 403 and rethrows if fallbacks fail", async () => {
+    const headersSeen: Array<Record<string, string>> = [];
+    const recovered = await postfetch("https://x.com/outer/status/2133978001146773623", {
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("cdn.syndication.twimg.com")) {
+          const h = new Headers(init?.headers);
+          headersSeen.push({ origin: h.get("origin") ?? "", referer: h.get("referer") ?? "" });
+          return new Response(JSON.stringify({ error: "Forbidden." }), { status: 403 });
+        }
+        if (url === "https://api.fxtwitter.com/status/2133978001146773623") {
+          return Response.json({
+            code: 200,
+            tweet: {
+              id: "2133978001146773623",
+              text: "Recovered from 403",
+              author: { screen_name: "outer", name: "Outer" },
+              media: { all: [{ type: "photo", url: "https://pbs.twimg.com/recovered.jpg" }] },
+            },
+          });
+        }
+        return new Response("", { status: 404 });
+      }) as typeof fetch,
+    });
+    expect(headersSeen).toEqual([{ origin: "https://platform.twitter.com", referer: "https://platform.twitter.com/" }]);
+    expect(recovered.metadata?.text).toBe("Recovered from 403");
+    expect(recovered.items[0]).toMatchObject({ kind: "image", url: "https://pbs.twimg.com/recovered.jpg?name=orig" });
+
+    await expect(postfetch("https://x.com/outer/status/2133978001146773623", {
+      fetch: (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes("cdn.syndication.twimg.com")) {
+          return new Response(JSON.stringify({ error: "Forbidden." }), { status: 403 });
+        }
+        return new Response("", { status: 404 });
+      }) as typeof fetch,
+    })).rejects.toThrow("Twitter syndication failed: 403");
+  });
+});
+
+describe("twitter syndication request", () => {
+  test("generates the deterministic embed challenge query parameters", () => {
+    expect(syndicationUrl("20")).toBe(
+      "https://cdn.syndication.twimg.com/tweet-result?id=20&lang=en&token=6dq1a2xwd9&ze8mfk=k88uky2gg23&j1ghe1=l489jzjbkh2l&pyx60j=68a70akmheav&cs3zr6=p84s16ahxl7f&fakayn=21k8d1xsh8oz&04bfdv=268jflo5t1gs&vntql1=2f8yq440qrk8",
+    );
+    expect(syndicationUrl("2133978001146773623")).toBe(
+      "https://cdn.syndication.twimg.com/tweet-result?id=2133978001146773623&lang=en&token=568384wm57z&2wcqws=2a1g8281uodo&zmxiaa=eqcys8cxazjt&kku8k0=14bhh8znyixu&zcpvfq=44jv82wz0cdi&mta66r=56li8dlhr7eu&63ayi2=1v9y08m9h8xx",
+    );
   });
 });

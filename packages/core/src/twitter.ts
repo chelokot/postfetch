@@ -29,11 +29,17 @@ export async function resolveTwitter(input: ResolveContext): Promise<PostfetchRe
   if (!id) {
     throw new Error("Tweet id not found");
   }
-  let tweet = await syndication(input.net, id);
-  if (string(tweet.__typename) === "TweetTombstone") {
-    const recovered = await tombstoneFallback(input.net, id);
+  let tweet: Json | null = null;
+  let syndicationError: unknown;
+  try {
+    tweet = await syndication(input.net, id);
+  } catch (error) {
+    syndicationError = error;
+  }
+  if (!tweet || string(tweet.__typename) === "TweetTombstone") {
+    const recovered = await twitterFallback(input.net, id);
     if (!recovered) {
-      throw new Error("Tweet is unavailable or age-restricted");
+      throw syndicationError ?? new Error("Tweet is unavailable or age-restricted");
     }
     tweet = recovered;
   }
@@ -247,11 +253,20 @@ function twitterTweets(tweet: Json, rootId: string, includeParents = false): Arr
   return tweets;
 }
 
+const SYNDICATION_ORIGIN = "https://platform.twitter.com";
+
 // The public syndication endpoint returns tweet media (video variants + photos)
-// without a guest token or bearer; the token is a non-validated cache key.
+// without a guest token or bearer. X validates the embed Origin header along
+// with deterministic query parameters computed from the tweet id.
 async function syndication(net: Net, id: string): Promise<Json> {
-  const url = `https://cdn.syndication.twimg.com/tweet-result?id=${id}&lang=en&token=${syndicationToken(id)}`;
-  const response = await net(url, { headers: { accept: "application/json", "user-agent": browserUserAgent() } });
+  const response = await net(syndicationUrl(id), {
+    headers: {
+      accept: "application/json",
+      origin: SYNDICATION_ORIGIN,
+      referer: `${SYNDICATION_ORIGIN}/`,
+      "user-agent": browserUserAgent(),
+    },
+  });
   if (!response.ok) {
     throw new Error(`Twitter syndication failed: ${response.status}`);
   }
@@ -260,6 +275,41 @@ async function syndication(net: Net, id: string): Promise<Json> {
     throw new Error("Twitter response invalid");
   }
   return payload;
+}
+
+export function syndicationUrl(id: string): string {
+  const rand = mulberry32(syndicationSeed(id));
+  const nextByte = () => Math.floor(rand() * 256);
+  const params = new URLSearchParams({ id, lang: "en", token: syndicationToken(id) });
+  for (let i = 0; i < scaleByte(nextByte(), 4, 10); i += 1) {
+    const key = rand().toString(36).slice(2, 8);
+    const tail = String(Number(id) * nextByte()).slice(-scaleByte(nextByte(), 7, 15)).split("e")[0] || "-1";
+    const digits = tail.split("").reverse().join("").replace(/0/g, "");
+    params.set(key, (Number(digits) * Math.PI).toString(36).replace(".", "8"));
+  }
+  return `https://cdn.syndication.twimg.com/tweet-result?${params.toString()}`;
+}
+
+function syndicationSeed(id: string): number {
+  let hash = 9;
+  for (let i = 0; i < id.length; i += 1) {
+    hash = Math.imul(hash ^ id.charCodeAt(i), 387420489);
+  }
+  return hash ^ (hash >>> 9);
+}
+
+function mulberry32(seed: number): () => number {
+  let state = seed;
+  return () => {
+    const t0 = (state += 1831565813);
+    let t = Math.imul(t0 ^ (t0 >>> 15), t0 | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function scaleByte(byte: number, min: number, max: number): number {
+  return Number(((byte * (max - min)) / 255 + min).toFixed(2));
 }
 
 function syndicationToken(id: string): string {
@@ -385,7 +435,7 @@ function normalizeVxTweet(tweet: Json): Json {
   };
 }
 
-async function tombstoneFallback(net: Net, id: string): Promise<Json | null> {
+async function twitterFallback(net: Net, id: string): Promise<Json | null> {
   const headers = { accept: "application/json", "user-agent": browserUserAgent() };
   const fx = await net(`https://api.fxtwitter.com/status/${encodeURIComponent(id)}`, { headers }, 1).catch(() => null);
   if (fx?.ok) {
