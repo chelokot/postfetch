@@ -361,4 +361,129 @@ describe("tiktok page fallbacks", () => {
     await expect(result).rejects.toThrow("TikTok hydration not found");
     expect(requests.some(({ url }) => url.includes("/embed/v2/"))).toBe(false);
   });
+
+  test("recovers region-restricted posts (10231 cross_border_violation) via tikwm fallback", async () => {
+    const id = "7720308859440614677";
+    const url = "https://vt.tiktok.com/ZSGqeeg9B/";
+    const requests: string[] = [];
+    const injectedFetch = (async (input: string | URL | Request) => {
+      const target = String(input);
+      requests.push(target);
+      if (target === url) {
+        return new Response(null, {
+          status: 301,
+          headers: { location: `https://www.tiktok.com/@holy_larp148/video/${id}` },
+        });
+      }
+      if (target === `https://www.tiktok.com/@i/video/${id}`) {
+        return new Response(`<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">${JSON.stringify({
+          __DEFAULT_SCOPE__: {
+            "webapp.video-detail": { statusCode: 10231, statusMsg: "cross_border_violation" },
+          },
+        })}</script>`);
+      }
+      if (target.startsWith("https://api22-normal-c-alisg.tiktokv.com/")) {
+        return Response.json({ status_code: 0, aweme_list: [] });
+      }
+      if (target.startsWith("https://www.tikwm.com/api/?url=")) {
+        return Response.json({
+          code: 0,
+          data: {
+            id,
+            title: "Geo-blocked video",
+            play: "https://cdn.test/geo.mp4",
+            duration: 9,
+            author: { unique_id: "holy_larp148", nickname: "Holy_Larp" },
+          },
+        });
+      }
+      return new Response("", { status: 404 });
+    }) as typeof fetch;
+
+    const result = await postfetch(url, { fetch: injectedFetch });
+    expect(result.items).toEqual([expect.objectContaining({ kind: "video", url: "https://cdn.test/geo.mp4" })]);
+    expect(result.metadata).toMatchObject({
+      text: "Geo-blocked video",
+      author: { handle: "holy_larp148", name: "Holy_Larp" },
+    });
+    expect(requests.filter((entry) => entry === `https://www.tiktok.com/@i/video/${id}`)).toHaveLength(1);
+  });
+
+  test("maps region-restricted posts (10231) to a typed 451 error when fallbacks fail", async () => {
+    const id = "7720308859440614677";
+    const injectedFetch = (async (input: string | URL | Request) => {
+      const target = String(input);
+      if (target === `https://www.tiktok.com/@i/video/${id}`) {
+        return new Response(`<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">${JSON.stringify({
+          __DEFAULT_SCOPE__: {
+            "webapp.video-detail": { statusCode: 10231, statusMsg: "cross_border_violation" },
+          },
+        })}</script>`);
+      }
+      return new Response("", { status: 404 });
+    }) as typeof fetch;
+
+    await expect(postfetch(`https://www.tiktok.com/@holy_larp148/video/${id}`, { fetch: injectedFetch })).rejects.toMatchObject({
+      status: 451,
+      reason: "unavailable",
+    });
+  });
+
+  test("recovers 10204 posts via fallback and maps unrecoverable ones to notFound", async () => {
+    const id = "7720308859440614678";
+    const detailHtml = `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">${JSON.stringify({
+      __DEFAULT_SCOPE__: {
+        "webapp.video-detail": { statusCode: 10204, statusMsg: "item doesn't exist" },
+      },
+    })}</script>`;
+
+    const recovered = await postfetch(`https://www.tiktok.com/@creator/video/${id}`, {
+      fetch: (async (input: string | URL | Request) => {
+        const target = String(input);
+        if (target === `https://www.tiktok.com/@i/video/${id}`) return new Response(detailHtml);
+        if (target.startsWith("https://www.tikwm.com/api/?url=")) {
+          return Response.json({
+            code: 0,
+            data: { id, title: "Recovered", play: "https://cdn.test/10204.mp4", author: { unique_id: "creator" } },
+          });
+        }
+        return new Response("", { status: 404 });
+      }) as typeof fetch,
+    });
+    expect(recovered.items[0]?.url).toBe("https://cdn.test/10204.mp4");
+
+    await expect(
+      postfetch(`https://www.tiktok.com/@creator/video/${id}`, {
+        fetch: (async (input: string | URL | Request) =>
+          String(input) === `https://www.tiktok.com/@i/video/${id}`
+            ? new Response(detailHtml)
+            : new Response("", { status: 404 })) as typeof fetch,
+      }),
+    ).rejects.toMatchObject({ status: 404, reason: "notFound" });
+  });
+
+  test("maps private and unavailable TikTok detail status codes without hitting fallbacks", async () => {
+    const cases = [
+      { statusCode: 10216, status: 403, reason: "private" },
+      { statusCode: 10222, status: 403, reason: "private" },
+      { statusCode: 10221, status: 404, reason: "notFound" },
+      { statusCode: 10217, status: 404, reason: "unavailable" },
+    ];
+    for (const entry of cases) {
+      const requests: string[] = [];
+      const injectedFetch = (async (input: string | URL | Request) => {
+        requests.push(String(input));
+        return new Response(`<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">${JSON.stringify({
+          __DEFAULT_SCOPE__: {
+            "webapp.video-detail": { statusCode: entry.statusCode, statusMsg: "" },
+          },
+        })}</script>`);
+      }) as typeof fetch;
+
+      await expect(
+        postfetch("https://www.tiktok.com/@creator/video/123", { fetch: injectedFetch }),
+      ).rejects.toMatchObject({ status: entry.status, reason: entry.reason });
+      expect(requests).toEqual(["https://www.tiktok.com/@i/video/123"]);
+    }
+  });
 });

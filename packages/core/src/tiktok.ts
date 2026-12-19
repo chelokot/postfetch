@@ -4,6 +4,7 @@ import {
   count,
   filename,
   isoFromEpochSeconds,
+  number,
   object,
   PostfetchError,
   string,
@@ -30,8 +31,19 @@ export async function resolveTiktok(input: ResolveContext): Promise<PostfetchRes
   if (!id) {
     throw new Error("TikTok video id not found");
   }
-  const page = await videoPage(input.net, id, asUrl(pageUrl).pathname.includes("/photo/"));
-  const user = author(page.item) ?? username(pageUrl) ?? "i";
+  const fallbackUser = username(pageUrl) ?? "i";
+  let page: { item: Json; cookie: string | null; userAgent: string };
+  try {
+    page = await videoPage(input.net, id, asUrl(pageUrl).pathname.includes("/photo/"));
+  } catch (error) {
+    if (error instanceof FallbackableDetailError) {
+      const fallback = await restrictedFallback(input.net, id, input.url, fallbackUser);
+      if (fallback) return fallback;
+      throw error.fallbackError;
+    }
+    throw error;
+  }
+  const user = author(page.item) ?? fallbackUser;
   const headers: Record<string, string> = {
     referer: `https://www.tiktok.com/@${encodeURIComponent(user)}/video/${encodeURIComponent(id)}`,
     "user-agent": page.userAgent,
@@ -44,7 +56,7 @@ export async function resolveTiktok(input: ResolveContext): Promise<PostfetchRes
     // TikTok returns a successful hydration response with an empty video for
     // sensitive-content posts that anonymous viewers must log in to open.
     if (page.item.isContentClassified === true) {
-      const fallback = await classifiedFallback(input.net, id, input.url, user);
+      const fallback = await restrictedFallback(input.net, id, input.url, user);
       if (fallback) return fallback;
       throw new PostfetchError(401, "TikTok post requires login to open classified content", "loginRequired");
     }
@@ -163,6 +175,37 @@ function videoId(input: string): string | null {
   return asUrl(input).pathname.match(/(?:video|photo)\/(\d+)/)?.[1] ?? null;
 }
 
+class FallbackableDetailError extends Error {
+  constructor(readonly fallbackError: PostfetchError) {
+    super(fallbackError.message);
+  }
+}
+
+function videoDetailError(detail: Json | null): Error {
+  const statusCode = detail ? number(detail.statusCode) : null;
+  const statusMsg = detail ? string(detail.statusMsg) : null;
+  if (statusCode === 10231 || statusMsg === "cross_border_violation") {
+    return new FallbackableDetailError(
+      new PostfetchError(451, "TikTok post is unavailable in this region (10231)", "unavailable"),
+    );
+  }
+  if (statusCode === 10204) {
+    return new FallbackableDetailError(
+      new PostfetchError(404, "TikTok post not found (10204)", "notFound"),
+    );
+  }
+  if (statusCode === 10216 || statusCode === 10222) {
+    return new PostfetchError(403, `TikTok post is private (${statusCode})`, "private");
+  }
+  if (statusCode === 10221) {
+    return new PostfetchError(404, "TikTok post not found (10221)", "notFound");
+  }
+  if (statusCode === 10217) {
+    return new PostfetchError(404, "TikTok post unavailable (10217)", "unavailable");
+  }
+  return new Error("TikTok itemStruct not found");
+}
+
 function itemStruct(html: string): Json {
   if (html.includes("SlardarWAF") || html.includes("_wafchallengeid")) {
     throw new Error("TikTok WAF challenge");
@@ -178,7 +221,7 @@ function itemStruct(html: string): Json {
   const info = detail && object(detail.itemInfo) ? detail.itemInfo : null;
   const item = info && object(info.itemStruct) ? info.itemStruct : null;
   if (!item) {
-    throw new Error("TikTok itemStruct not found");
+    throw videoDetailError(detail);
   }
   return item;
 }
@@ -493,7 +536,7 @@ async function tikwmFallback(net: Net, url: string, fallbackId: string, fallback
   };
 }
 
-async function classifiedFallback(
+async function restrictedFallback(
   net: Net,
   id: string,
   url: string,
