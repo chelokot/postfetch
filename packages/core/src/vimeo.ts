@@ -21,27 +21,11 @@ export async function resolveVimeo(input: ResolveContext): Promise<PlatformResul
   if (!ref) {
     throw new PostfetchError(400, "Vimeo video URL not recognized");
   }
-  const configUrl = new URL(`https://player.vimeo.com/video/${ref.id}/config`);
-  if (ref.hash) configUrl.searchParams.set("h", ref.hash);
   const headers = { referer: "https://vimeo.com/", "user-agent": browserUserAgent() };
-  const response = await input.net(configUrl.href, { headers });
-  if (response.status === 404) {
-    await response.body?.cancel().catch(() => {});
-    throw new PostfetchError(404, "Vimeo video not found", "notFound");
-  }
-  if (response.status === 403) {
-    await response.body?.cancel().catch(() => {});
-    throw new PostfetchError(403, "Vimeo video is private", "private");
-  }
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw new PostfetchError(response.status, `Vimeo lookup failed: ${response.status}`, "unavailable");
-  }
-  const payload: unknown = await response.json().catch(() => null);
-  if (!object(payload)) {
-    throw new PostfetchError(502, "Vimeo config invalid");
-  }
+  const payload = await fetchVimeoConfig(input.net, ref, headers);
 
+  const video = object(payload.video) ? payload.video : null;
+  const durationSeconds = video ? number(video.duration) ?? undefined : undefined;
   const request = object(payload.request) ? payload.request : null;
   const files = request && object(request.files) ? request.files : null;
   const progressive = files && Array.isArray(files.progressive) ? files.progressive.filter(object) : [];
@@ -56,11 +40,22 @@ export async function resolveVimeo(input: ResolveContext): Promise<PlatformResul
       ? [candidates[0].item]
       : await selectSizedGroups(input.net, [candidates], input.tryMaxBytes);
   } else {
-    const hlsUrl = pickVimeoHlsUrl(files);
-    if (!hlsUrl) {
+    const hlsUrls = pickVimeoHlsUrls(files);
+    if (hlsUrls.length === 0) {
       throw new PostfetchError(404, "Vimeo media not found", "notFound");
     }
-    const resolved = await resolveVimeoHls(input.net, hlsUrl, headers, input.preferredWidth);
+    const clearUrl = hlsUrls.find((url) => !isDrmUrl(url));
+    if (!clearUrl) {
+      throw new PostfetchError(403, "Vimeo video is DRM-protected", "private");
+    }
+    const resolved = await resolveVimeoHls(
+      input.net,
+      clearUrl,
+      headers,
+      input.preferredWidth,
+      input.tryMaxBytes,
+      durationSeconds,
+    );
     items = [{
       filename: filename(`vimeo_${ref.id}.mp4`),
       headers,
@@ -74,7 +69,6 @@ export async function resolveVimeo(input: ResolveContext): Promise<PlatformResul
     }];
   }
 
-  const video = object(payload.video) ? payload.video : null;
   const owner = video && object(video.owner) ? video.owner : null;
   return {
     archiveFilename: filename(`vimeo_${ref.id}.zip`),
@@ -84,12 +78,85 @@ export async function resolveVimeo(input: ResolveContext): Promise<PlatformResul
     metadata: {
       title: video ? string(video.title) ?? undefined : undefined,
       author: owner && string(owner.name) ? { name: string(owner.name)! } : undefined,
-      extra: {
-        durationSeconds: video ? number(video.duration) ?? undefined : undefined,
-      },
+      ...(durationSeconds !== undefined ? { extra: { durationSeconds } } : {}),
     },
     platform: "vimeo",
   };
+}
+
+async function fetchVimeoConfig(
+  net: ResolveContext["net"],
+  ref: { hash?: string; id: string },
+  headers: HeadersInit,
+): Promise<Json> {
+  const configUrl = new URL(`https://player.vimeo.com/video/${ref.id}/config`);
+  if (ref.hash) configUrl.searchParams.set("h", ref.hash);
+  const response = await net(configUrl.href, { headers });
+  if (response.ok) {
+    const payload: unknown = await response.json().catch(() => null);
+    if (object(payload)) return payload;
+  } else {
+    await response.body?.cancel().catch(() => {});
+  }
+
+  const playerUrl = new URL(`https://player.vimeo.com/video/${ref.id}`);
+  if (ref.hash) playerUrl.searchParams.set("h", ref.hash);
+  const htmlResponse = await net(playerUrl.href, { headers });
+  if (htmlResponse.ok) {
+    const html = await htmlResponse.text().catch(() => "");
+    const embedded = extractPlayerConfig(html);
+    if (embedded) return embedded;
+  } else {
+    await htmlResponse.body?.cancel().catch(() => {});
+  }
+
+  const status = htmlResponse.ok ? response.status : htmlResponse.status;
+  if (status === 404) {
+    throw new PostfetchError(404, "Vimeo video not found", "notFound");
+  }
+  if (status === 401 || status === 403) {
+    throw new PostfetchError(403, "Vimeo video is private", "private");
+  }
+  throw new PostfetchError(status || 502, `Vimeo lookup failed: ${status || 502}`, "unavailable");
+}
+
+function extractPlayerConfig(html: string): Json | null {
+  const marker = "window.playerConfig = ";
+  const index = html.indexOf(marker);
+  if (index < 0) return null;
+  const start = index + marker.length;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < html.length; i += 1) {
+    const ch = html[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          const parsed: unknown = JSON.parse(html.slice(start, i + 1));
+          return object(parsed) ? parsed : null;
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isDrmUrl(url: string): boolean {
+  return /\/drm\//i.test(url);
 }
 
 function parseVimeoUrl(input: string): { hash?: string; id: string } | null {
@@ -139,15 +206,27 @@ function progressiveCandidates(
   }));
 }
 
-function pickVimeoHlsUrl(files: Json | null): string | null {
+function pickVimeoHlsUrls(files: Json | null): string[] {
   const hls = files && object(files.hls) ? files.hls : null;
   const cdns = hls && object(hls.cdns) ? hls.cdns : null;
-  if (!cdns) return null;
+  if (!cdns) return [];
   const defaultCdn = string(hls?.default_cdn);
-  const preferred = defaultCdn && object(cdns[defaultCdn]) ? cdns[defaultCdn] : Object.values(cdns).find(object);
-  if (!preferred) return null;
-  const url = string(preferred.avc_url) ?? string(preferred.url);
-  return url && isHttpUrl(url) ? url : null;
+  const orderedCdns: Json[] = [];
+  if (defaultCdn && object(cdns[defaultCdn])) orderedCdns.push(cdns[defaultCdn]);
+  for (const [key, value] of Object.entries(cdns)) {
+    if (key !== defaultCdn && object(value)) orderedCdns.push(value);
+  }
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  for (const cdn of orderedCdns) {
+    for (const candidate of [string(cdn.avc_url), string(cdn.url), string(cdn.fallback_url)]) {
+      if (candidate && isHttpUrl(candidate) && !seen.has(candidate)) {
+        seen.add(candidate);
+        urls.push(candidate);
+      }
+    }
+  }
+  return urls;
 }
 
 async function resolveVimeoHls(
@@ -155,6 +234,8 @@ async function resolveVimeoHls(
   masterUrl: string,
   headers: HeadersInit,
   preferredWidth: number,
+  tryMaxBytes?: number,
+  durationSeconds?: number,
 ): Promise<{ audio?: string; video: string }> {
   const response = await net(masterUrl, { headers }).catch(() => null);
   if (!response?.ok) {
@@ -166,11 +247,27 @@ async function resolveVimeoHls(
     return { video: masterUrl };
   }
   const master = parseMaster(text, masterUrl);
-  const variant = master.variants.reduce<HlsVariant | null>((best, candidate) => {
-    if (!best) return candidate;
-    return Math.abs(candidate.width - preferredWidth) < Math.abs(best.width - preferredWidth) ? candidate : best;
-  }, null);
-  if (!variant) return { video: masterUrl };
+  if (master.variants.length === 0) return { video: masterUrl };
+
+  const clearVariants = master.variants.filter((v) => !isDrmUrl(v.url));
+  const pool = clearVariants.length > 0 ? clearVariants : master.variants;
+  let variant: HlsVariant;
+  if (tryMaxBytes !== undefined && durationSeconds && durationSeconds > 0) {
+    const fitting = pool.filter((v) => v.bandwidth > 0 && (v.bandwidth / 8) * durationSeconds * 1.1 <= tryMaxBytes);
+    if (fitting.length > 0) {
+      variant = fitting.reduce((best, candidate) =>
+        Math.abs(candidate.width - preferredWidth) < Math.abs(best.width - preferredWidth) ? candidate : best,
+      );
+    } else {
+      variant = pool.reduce((smallest, candidate) =>
+        (candidate.bandwidth || Infinity) < (smallest.bandwidth || Infinity) ? candidate : smallest,
+      );
+    }
+  } else {
+    variant = pool.reduce((best, candidate) =>
+      Math.abs(candidate.width - preferredWidth) < Math.abs(best.width - preferredWidth) ? candidate : best,
+    );
+  }
   const audio = variant.audioGroup ? master.audio[variant.audioGroup] : undefined;
   return { video: variant.url, ...(audio ? { audio } : {}) };
 }

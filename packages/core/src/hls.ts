@@ -1,5 +1,5 @@
 import { concat } from "./isobmff";
-import { readBody, type Net, type SegmentedStream } from "./internal";
+import { PostfetchError, readBody, type Net, type SegmentedStream } from "./internal";
 import { packedAacToMp4 } from "./packed-aac";
 
 // HLS support for the fMP4/CMAF playlists reddit-style muxing already covers:
@@ -146,7 +146,12 @@ function mediaSegments(text: string, baseUrl: string): Segment[] {
   let nextOffset = 0;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
-    if (line.startsWith("#EXT-X-MAP:")) {
+    if (line.startsWith("#EXT-X-KEY:")) {
+      const method = line.match(/METHOD=([^,\s]+)/i)?.[1]?.toUpperCase();
+      if (method && method !== "NONE") {
+        throw new PostfetchError(403, `HLS stream is encrypted (${method})`, "private");
+      }
+    } else if (line.startsWith("#EXT-X-MAP:")) {
       const uri = line.match(/URI="([^"]+)"/)?.[1];
       if (uri) {
         const range = byteRange(line.match(/BYTERANGE="([^"]+)"/)?.[1], nextOffset);

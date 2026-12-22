@@ -1,6 +1,6 @@
 {
   "name": "@postfetch/core",
-  "version": "0.18.0",
+  "version": "0.18.1",
   "description": "Zero-dependency typed core that turns Bluesky, Coub, Facebook, Imgur, Instagram, LinkedIn, Pinterest, Reddit, RedGifs, SoundCloud, Spotify, Streamable, Threads, TikTok, Twitch, Vimeo, X and YouTube post URLs into media files.",
   "license": "MIT",
   "type": "module",

@@ -178,6 +178,37 @@ describe("Coub, Vimeo, Streamable, RedGifs, and Imgur resolvers", () => {
     expect(requested).toBe("https://player.vimeo.com/video/76979871/config?h=abcdef1234");
     expect(result.platform).toBe("vimeo");
     expect(result.items[0]?.url).toBe("https://cdn.vimeo.test/360p.mp4");
+
+    // Falls back to player HTML window.playerConfig on /config 403, honors tryMaxBytes on HLS, and rejects DRM-only streams
+    const htmlFallbackFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/config")) return new Response("forbidden", { status: 403 });
+      if (url.includes("player.vimeo.com/video/22439234")) {
+        const cfg = {
+          video: { title: "The Mountain", duration: 100, owner: { name: "TSO" } },
+          request: { files: { hls: { default_cdn: "ak", cdns: { ak: { avc_url: "https://cdn.vimeo.test/master.m3u8" } } } } },
+        };
+        return new Response(`<html><script>window.playerConfig = ${JSON.stringify(cfg)};</script></html>`);
+      }
+      if (url === "https://cdn.vimeo.test/master.m3u8") {
+        return new Response([
+          "#EXTM3U",
+          "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1280x720",
+          "720p.m3u8",
+          "#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=640x360",
+          "360p.m3u8",
+        ].join("\n"));
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof globalThis.fetch;
+    const hlsRes = await postfetch("https://vimeo.com/22439234", { fetch: htmlFallbackFetch, tryMaxBytes: 40_000_000 });
+    expect(hlsRes.items[0]?.url).toBe("https://cdn.vimeo.test/360p.m3u8");
+
+    const drmFetch = (async () => Response.json({
+      video: { title: "DRM" },
+      request: { files: { hls: { default_cdn: "ak", cdns: { ak: { avc_url: "https://cdn.vimeo.test/v2/playlist/drm/cbcs/playlist.m3u8" } } } } },
+    })) as unknown as typeof globalThis.fetch;
+    await expect(postfetch("https://vimeo.com/76979871", { fetch: drmFetch })).rejects.toThrow(/DRM/i);
   });
 
   test("resolves Streamable and honors tryMaxBytes using manifest sizes without HEAD", async () => {
