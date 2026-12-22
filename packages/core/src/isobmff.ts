@@ -13,14 +13,18 @@ export type Box = {
 };
 
 export function parseBoxes(data: Uint8Array, start = 0, end = data.length): Box[] {
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let view: DataView | undefined;
   const boxes: Box[] = [];
   let offset = start;
   while (offset + 8 <= end) {
-    let size = view.getUint32(offset);
+    let size = readU32(data, offset);
     const type = String.fromCharCode(data[offset + 4], data[offset + 5], data[offset + 6], data[offset + 7]);
     let dataStart = offset + 8;
     if (size === 1) {
+      if (offset + 16 > end) {
+        break;
+      }
+      view ??= new DataView(data.buffer, data.byteOffset, data.byteLength);
       size = Number(view.getBigUint64(offset + 8));
       dataStart = offset + 16;
     } else if (size === 0) {
@@ -50,8 +54,7 @@ export function sliceBox(data: Uint8Array, box: Box): Uint8Array {
 
 export function buildBox(type: string, payload: Uint8Array): Uint8Array {
   const out = new Uint8Array(8 + payload.length);
-  const view = new DataView(out.buffer);
-  view.setUint32(0, out.length);
+  writeU32(out, 0, out.length);
   out[4] = type.charCodeAt(0);
   out[5] = type.charCodeAt(1);
   out[6] = type.charCodeAt(2);
@@ -61,7 +64,10 @@ export function buildBox(type: string, payload: Uint8Array): Uint8Array {
 }
 
 export function concat(parts: Uint8Array[]): Uint8Array {
-  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  let total = 0;
+  for (const part of parts) {
+    total += part.length;
+  }
   const out = new Uint8Array(total);
   let offset = 0;
   for (const part of parts) {
@@ -72,11 +78,14 @@ export function concat(parts: Uint8Array[]): Uint8Array {
 }
 
 export function readU32(data: Uint8Array, offset: number): number {
-  return new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(offset);
+  return ((data[offset] << 24) | (data[offset + 1] << 16) | (data[offset + 2] << 8) | data[offset + 3]) >>> 0;
 }
 
 export function writeU32(data: Uint8Array, offset: number, value: number): void {
-  new DataView(data.buffer, data.byteOffset, data.byteLength).setUint32(offset, value);
+  data[offset] = (value >>> 24) & 0xff;
+  data[offset + 1] = (value >>> 16) & 0xff;
+  data[offset + 2] = (value >>> 8) & 0xff;
+  data[offset + 3] = value & 0xff;
 }
 
 /** The version byte of a full box (the first byte of its payload). */

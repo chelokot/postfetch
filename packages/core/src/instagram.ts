@@ -2,13 +2,20 @@ import {
   asUrl,
   bool,
   count,
+  decodeHtml,
   filename,
+  hostMatches,
+  isHttpUrl,
   isoFromEpochSeconds,
   number,
   object,
+  orderedVersions,
   PostfetchError,
+  reasonStatus,
+  selectSizedGroups,
   string,
   type InstagramExtra,
+  type PostComment,
   type PostMetadata,
   type PostfetchReason,
   type ResolveContext,
@@ -16,6 +23,7 @@ import {
   type Json,
   type PostfetchResult,
   type MediaItem,
+  type SizedCandidate,
 } from "./internal";
 import { browserFingerprint, browserUserAgent, instagramAppUserAgent, navigationHeaders } from "./fingerprint";
 
@@ -71,34 +79,40 @@ export async function resolveInstagram(input: ResolveContext): Promise<Postfetch
   const code = shortcode(resolvedUrl);
   const videoRequired = /\/(?:reel|reels|tv)\//.test(asUrl(resolvedUrl).pathname);
   const page = await pageMedia(input.net, code, input.preferredWidth);
+  type OembedResult = { body: string; mediaId: string | null; status: number | null };
+  let oembedPromise: Promise<OembedResult> | undefined;
+  const getOembed = () => oembedPromise ??= fetchOembed(input.net, code);
   let mobile: Promise<Json | null> | undefined;
-  const getMobile = () => mobile ??= mobileMedia(input.net, code, input.preferredWidth, page.media);
+  const getMobile = () => mobile ??= mobileMedia(input.net, code, input.preferredWidth, page.media, getOembed);
   const resolvers: Array<() => Promise<Json | null>> = [
     async () => page.media,
     getMobile,
     () => embedMedia(input.net, code),
-    () => graphqlMedia(input.net, code),
+    () => graphqlMedia(input.net, code, page.response),
   ];
   let media: Json | null = null;
   for (const resolve of resolvers) {
     const candidate = await resolve();
-    if (candidate && (!videoRequired || mediaItems(candidate, code, input.preferredWidth).some((item) => item.kind === "video"))) {
+    if (candidate && (!videoRequired || mediaGroups(candidate, code, input.preferredWidth).some((group) => group[0].item.kind === "video"))) {
       media = candidate;
       break;
     }
   }
   if (!media) {
-    const unavailable = await instagramUnavailable(input.net, code, page.reason);
+    const unavailable = await instagramUnavailable(getOembed, code, page.reason);
     if (unavailable.reason === "ageRestricted" || unavailable.reason === "loginRequired") {
       const fallback = await downloadgramFallback(input.net, resolvedUrl, code);
       if (fallback) return fallback;
     }
     throw unavailable;
   }
-  const items = mediaItems(media, code, input.preferredWidth);
-  if (items.length === 0) {
+  const groups = mediaGroups(media, code, input.preferredWidth);
+  if (groups.length === 0) {
     throw new Error("Instagram media url not found");
   }
+  const items = input.tryMaxBytes === undefined
+    ? groups.map((group) => group[0].item)
+    : await selectSizedGroups(input.net, groups, input.tryMaxBytes);
   // The logged-out page often omits music_metadata altogether. Ask the mobile
   // endpoint once for that post's soundtrack, retaining the page's visuals and
   // metadata even when the optional lookup is gated or fails. An explicit null
@@ -111,20 +125,105 @@ export async function resolveInstagram(input: ResolveContext): Promise<Postfetch
     const audio = samePost ? instagramAudio(richer, code) : null;
     if (audio) items.push(audio);
   }
-  return { archiveFilename: filename(`instagram_${code}.zip`), comments: [], id: code, items, metadata: instagramMetadata(media), platform: "instagram" };
+  return {
+    archiveFilename: filename(`instagram_${code}.zip`),
+    comments: instagramComments(media, code, input.comments),
+    id: code,
+    items,
+    metadata: instagramMetadata(media),
+    platform: "instagram",
+  };
 }
 
-async function instagramUnavailable(net: Net, code: string, pageReason?: PostfetchReason): Promise<PostfetchError> {
+function instagramComments(media: Json, code: string, limit: number | undefined): PostComment[] {
+  if (!limit || !Number.isSafeInteger(limit) || limit <= 0) return [];
+  const postOwner = object(media.user) ? string(media.user.username)?.toLowerCase()
+    : object(media.owner) ? string(media.owner.username)?.toLowerCase()
+    : undefined;
+  const rawList: Json[] = [];
+  if (Array.isArray(media.preview_comments)) {
+    rawList.push(...media.preview_comments.filter(object));
+  }
+  if (Array.isArray(media.comments)) {
+    rawList.push(...media.comments.filter(object));
+  }
+  for (const edgeKey of ["edge_media_to_parent_comment", "edge_media_to_comment"] as const) {
+    const conn = object(media[edgeKey]) && Array.isArray(media[edgeKey].edges) ? media[edgeKey].edges : [];
+    for (const edge of conn) {
+      if (object(edge) && object(edge.node)) rawList.push(edge.node);
+    }
+  }
+  const seen = new Set<string>();
+  const byAuthor: PostComment[] = [];
+  const others: PostComment[] = [];
+  for (const entry of rawList) {
+    const id = string(entry.pk) ?? string(entry.id);
+    const text = string(entry.text);
+    if (!id || !text || seen.has(id)) continue;
+    seen.add(id);
+    const user = object(entry.user) ? entry.user : object(entry.owner) ? entry.owner : null;
+    const handle = user ? string(user.username) : null;
+    const rawAvatar = user ? string(user.profile_pic_url) : null;
+    const avatar = rawAvatar && isHttpUrl(rawAvatar) ? rawAvatar : undefined;
+    const comment: PostComment = {
+      id,
+      url: `https://www.instagram.com/p/${code}/c/${id}/`,
+      items: [],
+      metadata: {
+        text,
+        author: user
+          ? {
+              handle: handle ?? undefined,
+              name: string(user.full_name) ?? undefined,
+              verified: bool(user.is_verified),
+              ...(avatar ? { avatar } : {}),
+            }
+          : undefined,
+        createdAt: isoFromEpochSeconds(entry.created_at ?? entry.created_at_utc),
+        likeCount: count(entry.comment_like_count) ?? edgeCount(entry.edge_liked_by),
+      },
+    };
+    if (postOwner && handle?.toLowerCase() === postOwner) {
+      byAuthor.push(comment);
+    } else {
+      others.push(comment);
+    }
+  }
+  return [...byAuthor, ...others].slice(0, limit);
+}
+
+async function fetchOembed(net: Net, code: string): Promise<{ body: string; mediaId: string | null; status: number | null }> {
   const url = new URL("https://i.instagram.com/api/v1/oembed/");
   url.searchParams.set("url", `https://www.instagram.com/p/${code}/`);
   const response = await net(url.href, { headers: mobileHeaders() }, 1).catch(() => null);
-  const body = response ? await response.text().catch(() => "") : "";
+  if (!response) {
+    return { body: "", mediaId: null, status: null };
+  }
+  const body = await response.text().catch(() => "");
+  let id: string | null = null;
+  if (response.ok) {
+    try {
+      const parsed: unknown = JSON.parse(body);
+      id = object(parsed) ? string(parsed.media_id) : null;
+    } catch {
+      id = null;
+    }
+  }
+  return { body, mediaId: id, status: response.status };
+}
+
+async function instagramUnavailable(
+  getOembed: () => Promise<{ body: string; mediaId: string | null; status: number | null }>,
+  code: string,
+  pageReason?: PostfetchReason,
+): Promise<PostfetchError> {
+  const oembed = await getOembed();
   // The page can identify an age gate even when oembed only reports a generic
   // geoblock_required error with no MIN_AGE_ACCOUNT marker.
-  const reason = pageReason ?? instagramUnavailableReason(response?.status ?? 0, body, code);
+  const reason = pageReason ?? instagramUnavailableReason(oembed.status ?? 0, oembed.body, code);
   // Carry the oembed status so an unclassified failure still leaves a raw clue
   // (200 = post is public but no media could be parsed; 429 = throttled; …).
-  const probe = response ? `oembed ${response.status}` : "oembed unreachable";
+  const probe = oembed.status !== null ? `oembed ${oembed.status}` : "oembed unreachable";
   return new PostfetchError(reasonStatus(reason), `Instagram post unavailable: ${reason} (${probe})`, reason);
 }
 
@@ -159,21 +258,6 @@ export function instagramUnavailableReason(status: number, body: string, code?: 
 // owner-scoped suffix (for example 39 characters in total).
 function isPrivateShortcode(code: string): boolean {
   return code.length > 11;
-}
-
-function reasonStatus(reason: PostfetchReason): number {
-  switch (reason) {
-    case "ageRestricted":
-      return 451;
-    case "private":
-      return 403;
-    case "loginRequired":
-      return 401;
-    case "rateLimited":
-      return 429;
-    default:
-      return 404;
-  }
 }
 
 export function instagramMetadata(media: Json): PostMetadata & { extra?: InstagramExtra } {
@@ -224,8 +308,7 @@ const shareRedirectStatuses = new Set([301, 302, 303, 307, 308]);
 const maxShareRedirects = 5;
 
 function isInstagramHost(host: string): boolean {
-  const normalized = host.toLowerCase();
-  return normalized === "instagram.com" || normalized.endsWith(".instagram.com");
+  return hostMatches(host, "instagram.com");
 }
 
 function isShareUrl(input: string): boolean {
@@ -336,9 +419,16 @@ function shortcode(input: string): string {
   return code;
 }
 
-async function pageMedia(net: Net, code: string, preferredWidth: number): Promise<{ media: Json | null; reason?: PostfetchReason }> {
+type PageSnapshot = { headers: Headers; html: string };
+
+async function pageMedia(
+  net: Net,
+  code: string,
+  preferredWidth: number,
+): Promise<{ media: Json | null; reason?: PostfetchReason; response?: PageSnapshot }> {
   const response = await net(`https://www.instagram.com/p/${code}/`, { headers: navigationHeaders() });
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     return { media: null };
   }
   const html = await response.text();
@@ -347,8 +437,9 @@ async function pageMedia(net: Net, code: string, preferredWidth: number): Promis
     ? instagramUnavailableReason(400, JSON.stringify(media.gating_ruling))
     : "unavailable";
   return {
-    media: media && mediaItems(media, code, preferredWidth).length > 0 ? media : null,
+    media: media && mediaGroups(media, code, preferredWidth).length > 0 ? media : null,
     reason: reason === "unavailable" ? undefined : reason,
+    response: { headers: response.headers, html },
   };
 }
 
@@ -397,24 +488,19 @@ function searchMedia(node: unknown, code: string): Json | null {
   return null;
 }
 
-async function mobileMedia(net: Net, code: string, preferredWidth: number, hint?: Json | null): Promise<Json | null> {
-  const id = string(hint?.pk) ?? string(hint?.id) ?? await mediaId(net, code);
+async function mobileMedia(
+  net: Net,
+  code: string,
+  preferredWidth: number,
+  hint: Json | null | undefined,
+  getOembed: () => Promise<{ mediaId: string | null }>,
+): Promise<Json | null> {
+  const id = string(hint?.pk) ?? string(hint?.id) ?? (await getOembed()).mediaId;
   if (!id) {
     return null;
   }
   const media = await mobileInfo(net, id);
-  return media && mediaItems(media, code, preferredWidth).length > 0 ? media : null;
-}
-
-async function mediaId(net: Net, code: string): Promise<string | null> {
-  const url = new URL("https://i.instagram.com/api/v1/oembed/");
-  url.searchParams.set("url", `https://www.instagram.com/p/${code}/`);
-  const response = await net(url.href, { headers: mobileHeaders() }, 1);
-  if (!response.ok) {
-    return null;
-  }
-  const payload = await response.json().catch(() => null);
-  return object(payload) ? string(payload.media_id) : null;
+  return media && mediaGroups(media, code, preferredWidth).length > 0 ? media : null;
 }
 
 async function mobileInfo(net: Net, mediaId: string): Promise<Json | null> {
@@ -422,6 +508,7 @@ async function mobileInfo(net: Net, mediaId: string): Promise<Json | null> {
     headers: mobileHeaders(),
   }, 1);
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     return null;
   }
   const payload = await response.json().catch(() => null);
@@ -435,6 +522,7 @@ async function embedMedia(net: Net, code: string): Promise<Json | null> {
     headers: embedHeaders(),
   });
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     return null;
   }
   const html = await response.text();
@@ -442,12 +530,22 @@ async function embedMedia(net: Net, code: string): Promise<Json | null> {
   if (!init) {
     return null;
   }
-  const parsed: unknown = JSON.parse(init);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(init);
+  } catch {
+    return null;
+  }
   const contextJson = object(parsed) ? string(parsed.contextJSON) : null;
   if (!contextJson) {
     return null;
   }
-  const context: unknown = JSON.parse(contextJson);
+  let context: unknown;
+  try {
+    context = JSON.parse(contextJson);
+  } catch {
+    return null;
+  }
   if (!object(context)) {
     return null;
   }
@@ -456,8 +554,8 @@ async function embedMedia(net: Net, code: string): Promise<Json | null> {
   return embedded ?? gqlMedia;
 }
 
-async function graphqlMedia(net: Net, code: string): Promise<Json | null> {
-  const params = await graphqlParams(net, code);
+async function graphqlMedia(net: Net, code: string, pageSnapshot?: PageSnapshot): Promise<Json | null> {
+  const params = await graphqlParams(net, code, pageSnapshot);
   if (!params) {
     return null;
   }
@@ -482,6 +580,7 @@ async function graphqlMedia(net: Net, code: string): Promise<Json | null> {
     method: "POST",
   });
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     return null;
   }
   const payload = await response.json().catch(() => null);
@@ -489,21 +588,34 @@ async function graphqlMedia(net: Net, code: string): Promise<Json | null> {
   return data ? gqlShortcodeMedia(data) : null;
 }
 
-async function graphqlParams(net: Net, code: string): Promise<{ body: Record<string, string>; headers: Record<string, string> } | null> {
-  const response = await net(`https://www.instagram.com/p/${code}/`, {
-    headers: embedHeaders(),
-  });
-  if (!response.ok) {
-    return null;
+async function graphqlParams(
+  net: Net,
+  code: string,
+  pageSnapshot?: PageSnapshot,
+): Promise<{ body: Record<string, string>; headers: Record<string, string> } | null> {
+  let headers: Headers;
+  let html: string;
+  if (pageSnapshot) {
+    headers = pageSnapshot.headers;
+    html = pageSnapshot.html;
+  } else {
+    const response = await net(`https://www.instagram.com/p/${code}/`, {
+      headers: embedHeaders(),
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+    headers = response.headers;
+    html = await response.text();
   }
-  const html = await response.text();
   const site = entryObject("SiteData", html);
   const polaris = entryObject("PolarisSiteData", html);
   const web = entryObject("DGWWebConfig", html);
   const push = entryObject("InstagramWebPushInfo", html);
   const lsd = entryObject("LSD", html)?.token ?? randomToken();
   const csrf = entryObject("InstagramSecurityConfig", html)?.csrf_token;
-  const cookie = instagramCookies(response.headers, {
+  const cookie = instagramCookies(headers, {
     csrftoken: string(csrf),
     dpr: "2",
     ig_did: string(polaris?.device_id),
@@ -557,19 +669,25 @@ function gqlShortcodeMedia(data: Json): Json | null {
   return object(media) ? media : null;
 }
 
-function mediaItems(media: Json, code: string, preferredWidth: number): MediaItem[] {
+function mediaGroups(media: Json, code: string, preferredWidth: number): SizedCandidate[][] {
   const sidecar = object(media.edge_sidecar_to_children) && Array.isArray(media.edge_sidecar_to_children.edges)
     ? media.edge_sidecar_to_children.edges
     : [];
-  const oldItems = sidecar.flatMap((edge, index) => {
+  const oldGroups = sidecar.flatMap((edge, index) => {
     const node = object(edge) && object(edge.node) ? edge.node : null;
-    return node ? instagramItem(node, code, index + 1, preferredWidth) : [];
+    const candidates = node ? instagramCandidates(node, code, index + 1, preferredWidth) : [];
+    return candidates.length > 0 ? [candidates] : [];
   });
   const carousel = Array.isArray(media.carousel_media) ? media.carousel_media.filter(object) : [];
-  const newItems = carousel.flatMap((item, index) => instagramItem(item, code, index + 1, preferredWidth));
-  const items = oldItems.length > 0 ? oldItems : newItems.length > 0 ? newItems : instagramItem(media, code, null, preferredWidth);
-  const audio = soundtrackEligible(items) ? instagramAudio(media, code) : null;
-  return audio ? [...items, audio] : items;
+  const newGroups = carousel.flatMap((item, index) => {
+    const candidates = instagramCandidates(item, code, index + 1, preferredWidth);
+    return candidates.length > 0 ? [candidates] : [];
+  });
+  const single = instagramCandidates(media, code, null, preferredWidth);
+  const groups = oldGroups.length > 0 ? oldGroups : newGroups.length > 0 ? newGroups : single.length > 0 ? [single] : [];
+  const primary = groups.map((group) => group[0].item);
+  const audio = soundtrackEligible(primary) ? instagramAudio(media, code) : null;
+  return audio ? [...groups, [{ item: audio, quality: 0 }]] : groups;
 }
 
 function soundtrackEligible(items: MediaItem[]): boolean {
@@ -626,30 +744,41 @@ function instagramCookies(headers: Headers, fallback: Record<string, string | nu
   return [...cookies].map(([name, value]) => `${name}=${value}`).join("; ");
 }
 
-function instagramItem(media: Json, code: string, index: number | null, preferredWidth: number): MediaItem[] {
-  const video = selectVersion(media.video_versions, preferredWidth) ?? string(media.video_url);
+function instagramCandidates(media: Json, code: string, index: number | null, preferredWidth: number): SizedCandidate[] {
   const suffix = index === null ? "" : `_${index}`;
-  if (video) {
-    return [{
-      filename: filename(`instagram_${code}${suffix}.mp4`),
-      headers: { "user-agent": browserUserAgent() },
-      id: code,
-      kind: "video",
-      mime: "video/mp4",
-      platform: "instagram",
-      url: video,
-    }];
+  const versions = orderedVersions(media.video_versions, preferredWidth);
+  const fallbackVideo = string(media.video_url);
+  if (versions.length > 0 || fallbackVideo) {
+    const urls = versions.length > 0
+      ? versions
+      : [{ url: fallbackVideo!, width: null }];
+    const headers = { "user-agent": browserUserAgent() };
+    return urls.map((entry, rank) => ({
+      quality: entry.width ?? urls.length - rank,
+      item: {
+        filename: filename(`instagram_${code}${suffix}.mp4`),
+        headers,
+        id: code,
+        kind: "video" as const,
+        mime: "video/mp4",
+        platform: "instagram" as const,
+        url: entry.url,
+      },
+    }));
   }
   const image = selectImage(media);
   return image
     ? [{
-      filename: filename(`instagram_${code}${suffix}.jpg`),
-      headers: { "user-agent": browserUserAgent() },
-      id: code,
-      kind: "image",
-      mime: "image/jpeg",
-      platform: "instagram",
-      url: image,
+      quality: 0,
+      item: {
+        filename: filename(`instagram_${code}${suffix}.jpg`),
+        headers: { "user-agent": browserUserAgent() },
+        id: code,
+        kind: "image",
+        mime: "image/jpeg",
+        platform: "instagram",
+        url: image,
+      },
     }]
     : [];
 }
@@ -662,30 +791,35 @@ function selectImage(media: Json): string | null {
   return first ?? string(media.display_url);
 }
 
-function selectVersion(value: unknown, preferredWidth: number): string | null {
-  const versions = Array.isArray(value) ? value.filter(object) : [];
-  const best = versions.reduce<Json | null>((current, candidate) => {
-    const width = number(candidate.width);
-    const currentWidth = current ? number(current.width) : null;
-    if (width === null) {
-      return current;
-    }
-    if (currentWidth === null) {
-      return candidate;
-    }
-    return Math.abs(width - preferredWidth) < Math.abs(currentWidth - preferredWidth) ? candidate : current;
-  }, null);
-  const selected = best ?? versions[0] ?? null;
-  return selected ? string(selected.url) : null;
-}
-
 function entryObject(name: string, html: string): Json | null {
-  const raw = html.match(new RegExp(`\\\\["${name}",.*?,({.*?}),\\\\d+\\\\]`))?.[1];
-  if (!raw) {
+  const prefix = html.match(new RegExp(`\\["${name}",[^\\[]*?\\{`));
+  if (!prefix || prefix.index === undefined) {
     return null;
   }
-  const parsed: unknown = JSON.parse(raw);
-  return object(parsed) ? parsed : null;
+  const start = prefix.index + prefix[0].length - 1;
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+  for (let index = start; index < html.length; index += 1) {
+    const ch = html[index];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') quoted = false;
+    } else if (ch === '"') {
+      quoted = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}" && --depth === 0) {
+      try {
+        const parsed: unknown = JSON.parse(html.slice(start, index + 1));
+        return object(parsed) ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
 }
 
 function queryNumber(name: string, html: string): number | null {
@@ -696,15 +830,6 @@ function queryNumber(name: string, html: string): number | null {
 
 function randomToken(length = 8): string {
   return crypto.getRandomValues(new Uint8Array(length)).reduce((value, byte) => value + (byte % 36).toString(36), "");
-}
-
-function isHttpUrl(value: string): boolean {
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
-  } catch {
-    return false;
-  }
 }
 
 function decodeBase64UrlJson(segment: string): Json | null {
@@ -762,22 +887,11 @@ function parseDownloadgramItems(html: string, code: string): MediaItem[] {
   });
 }
 
-function decodeHtmlEntities(input: string): string {
-  return input
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number.parseInt(dec, 10)))
-    .replace(/&quot;/g, "\"")
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&");
-}
-
 function metaContent(html: string, property: string): string | undefined {
   const escaped = property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const raw = html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']*)["']`, "i"))?.[1]
     ?? html.match(new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${escaped}["']`, "i"))?.[1];
-  return raw ? decodeHtmlEntities(raw).trim() || undefined : undefined;
+  return raw ? decodeHtml(raw).trim() || undefined : undefined;
 }
 
 function instagramOgMetadata(html: string): PostMetadata | undefined {

@@ -1,3 +1,7 @@
+import { childBoxes, findBox, parseBoxes, readU32 } from "./isobmff";
+
+const DEFAULT_PROCESS_TIMEOUT_MS = 120_000;
+
 type CommandResult = {
   stderr: string;
   stdout: string;
@@ -16,20 +20,23 @@ export type Mp4RemuxRuntime = {
   makeTempDir(prefix: string): Promise<string>;
   readFile(path: string): Promise<Uint8Array>;
   removeDir(path: string): Promise<void>;
-  run(command: string, args: string[]): Promise<CommandResult>;
+  run(command: string, args: string[], signal?: AbortSignal): Promise<CommandResult>;
   writeFile(path: string, bytes: Uint8Array): Promise<void>;
 };
 
 /**
  * Normalize an MP4, extract a Telegram-compatible JPEG thumbnail, and calculate
  * the presentation dimensions and duration. Encoded media is left untouched;
- * FFmpeg only rebuilds the container and timing tables.
+ * FFmpeg remuxes the container and extracts the thumbnail in a single pass, and
+ * duration/dimensions are read directly from the MP4 `moov` box (falling back
+ * to FFprobe only when the header omits them).
  */
 export async function prepareMp4(
   bytes: Uint8Array,
   ffmpegPath = "ffmpeg",
   ffprobePath = "ffprobe",
   runtime?: Mp4RemuxRuntime,
+  signal?: AbortSignal,
 ): Promise<PreparedMp4 | null> {
   let directory: string | undefined;
   let io: Mp4RemuxRuntime | undefined;
@@ -38,79 +45,74 @@ export async function prepareMp4(
     directory = await io.makeTempDir("postfetch-remux-");
     const inputPath = `${directory}/input.mp4`;
     const outputPath = `${directory}/output.mp4`;
+    const thumbnailPath = `${directory}/thumbnail.jpg`;
     await io.writeFile(inputPath, bytes);
-    const result = await io.run(ffmpegPath, [
-      "-nostdin",
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-y",
-      "-i",
-      inputPath,
-      "-map",
-      "0:v:0",
-      "-map",
-      "0:a:0?",
-      "-c",
-      "copy",
-      "-movflags",
-      "+faststart",
-      "-avoid_negative_ts",
-      "make_zero",
-      "-use_editlist",
-      "0",
-      outputPath,
-    ]);
+    const result = await io.run(
+      ffmpegPath,
+      [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        inputPath,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-use_editlist",
+        "0",
+        outputPath,
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=320:320:force_original_aspect_ratio=decrease",
+        "-c:v",
+        "mjpeg",
+        "-q:v",
+        "5",
+        thumbnailPath,
+      ],
+      signal,
+    );
     if (!result.success) {
       return null;
     }
-    const output = await io.readFile(outputPath);
-    if (output.length === 0) {
+    const [output, thumbnail] = await Promise.all([io.readFile(outputPath), io.readFile(thumbnailPath)]);
+    if (output.length === 0 || !validThumbnail(thumbnail)) {
       return null;
     }
-    const thumbnailPath = `${directory}/thumbnail.jpg`;
-    const thumbnailResult = await io.run(ffmpegPath, [
-      "-nostdin",
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-y",
-      "-i",
-      outputPath,
-      "-map",
-      "0:v:0",
-      "-frames:v",
-      "1",
-      "-vf",
-      "scale=320:320:force_original_aspect_ratio=decrease",
-      "-c:v",
-      "mjpeg",
-      "-q:v",
-      "5",
-      thumbnailPath,
-    ]);
-    if (!thumbnailResult.success) {
-      return null;
+    let metadata = parseMp4MoovMetadata(output);
+    if (!metadata) {
+      const probe = await io.run(
+        ffprobePath,
+        [
+          "-v",
+          "error",
+          "-select_streams",
+          "v:0",
+          "-show_entries",
+          "stream=width,height,duration:stream_side_data=rotation:format=duration",
+          "-of",
+          "json",
+          outputPath,
+        ],
+        signal,
+      );
+      if (!probe.success) {
+        return null;
+      }
+      metadata = parseVideoMetadata(probe.stdout);
     }
-    const thumbnail = await io.readFile(thumbnailPath);
-    if (!validThumbnail(thumbnail)) {
-      return null;
-    }
-    const probe = await io.run(ffprobePath, [
-      "-v",
-      "error",
-      "-select_streams",
-      "v:0",
-      "-show_entries",
-      "stream=width,height,duration:stream_side_data=rotation:format=duration",
-      "-of",
-      "json",
-      outputPath,
-    ]);
-    if (!probe.success) {
-      return null;
-    }
-    const metadata = parseVideoMetadata(probe.stdout);
     return metadata ? { bytes: output, thumbnail, ...metadata } : null;
   } catch {
     return null;
@@ -118,6 +120,63 @@ export async function prepareMp4(
     if (directory && io) {
       await io.removeDir(directory).catch(() => undefined);
     }
+  }
+}
+
+export function parseMp4MoovMetadata(bytes: Uint8Array): Pick<PreparedMp4, "duration" | "height" | "width"> | null {
+  try {
+    const top = parseBoxes(bytes);
+    const moov = findBox(top, "moov");
+    if (!moov) return null;
+    const moovChildren = childBoxes(bytes, moov);
+    const mvhd = findBox(moovChildren, "mvhd");
+    if (!mvhd) return null;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const mvhdVersion = bytes[mvhd.dataStart];
+    const timescale = mvhdVersion === 1
+      ? readU32(bytes, mvhd.dataStart + 20)
+      : readU32(bytes, mvhd.dataStart + 12);
+    const rawDuration = mvhdVersion === 1
+      ? Number(view.getBigUint64(mvhd.dataStart + 24))
+      : readU32(bytes, mvhd.dataStart + 16);
+    if (!(timescale > 0 && rawDuration > 0 && Number.isFinite(rawDuration))) {
+      return null;
+    }
+    for (const trak of moovChildren) {
+      if (trak.type !== "trak") continue;
+      const trakChildren = childBoxes(bytes, trak);
+      const mdia = findBox(trakChildren, "mdia");
+      const hdlr = mdia ? findBox(childBoxes(bytes, mdia), "hdlr") : undefined;
+      if (!hdlr || hdlr.dataStart + 12 > hdlr.end) continue;
+      const handler = String.fromCharCode(
+        bytes[hdlr.dataStart + 8],
+        bytes[hdlr.dataStart + 9],
+        bytes[hdlr.dataStart + 10],
+        bytes[hdlr.dataStart + 11],
+      );
+      if (handler !== "vide") continue;
+      const tkhd = findBox(trakChildren, "tkhd");
+      if (!tkhd || tkhd.end - tkhd.dataStart < 80) continue;
+      let width = Math.round(readU32(bytes, tkhd.end - 8) / 65536);
+      let height = Math.round(readU32(bytes, tkhd.end - 4) / 65536);
+      if (!(width > 0 && height > 0)) continue;
+      const matrixAt = tkhd.end - 44;
+      const a = view.getInt32(matrixAt);
+      const b = view.getInt32(matrixAt + 4);
+      const c = view.getInt32(matrixAt + 12);
+      const d = view.getInt32(matrixAt + 16);
+      if (a === 0 && d === 0 && b !== 0 && c !== 0) {
+        [width, height] = [height, width];
+      }
+      return {
+        duration: Math.ceil(rawDuration / timescale),
+        height,
+        width,
+      };
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -174,21 +233,53 @@ export async function nodeRuntime(): Promise<Mp4RemuxRuntime> {
     removeDir: async (path) => {
       await rm(path, { force: true, recursive: true });
     },
-    run: (command, args) =>
+    run: (command, args, signal) =>
       new Promise((resolve) => {
+        if (signal?.aborted) {
+          resolve({ stderr: "aborted", stdout: "", success: false });
+          return;
+        }
         const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+        const stdoutDecoder = new TextDecoder();
+        const stderrDecoder = new TextDecoder();
         let stderr = "";
         let stdout = "";
+        let settled = false;
+        const finish = (result: CommandResult) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          resolve(result);
+        };
+        const killChild = (reason: string) => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process already exited.
+          }
+          finish({ stderr: stderr || reason, stdout, success: false });
+        };
+        const onAbort = () => killChild("aborted");
+        const timer = setTimeout(() => killChild("process timed out"), DEFAULT_PROCESS_TIMEOUT_MS);
+        signal?.addEventListener("abort", onAbort, { once: true });
+
         child.stdout?.on("data", (chunk: Uint8Array) => {
-          stdout += new TextDecoder().decode(chunk);
+          stdout += stdoutDecoder.decode(chunk, { stream: true });
         });
         child.stderr?.on("data", (chunk: Uint8Array) => {
           if (stderr.length < 4096) {
-            stderr += new TextDecoder().decode(chunk).slice(0, 4096 - stderr.length);
+            stderr += stderrDecoder.decode(chunk, { stream: true }).slice(0, 4096 - stderr.length);
           }
         });
-        child.once("error", (error) => resolve({ stderr: error.message, stdout, success: false }));
-        child.once("close", (code) => resolve({ stderr, stdout, success: code === 0 }));
+        child.once("error", (error) => finish({ stderr: error.message, stdout, success: false }));
+        child.once("close", (code) => {
+          stdout += stdoutDecoder.decode();
+          if (stderr.length < 4096) {
+            stderr += stderrDecoder.decode().slice(0, 4096 - stderr.length);
+          }
+          finish({ stderr, stdout, success: code === 0 });
+        });
       }),
     writeFile: async (path, value) => {
       await writeFile(path, value);

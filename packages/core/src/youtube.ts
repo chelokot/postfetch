@@ -1,12 +1,16 @@
 import {
   asUrl,
+  bool,
   count,
   filename,
+  isHttpUrl,
   isoFromDateString,
   number,
   object,
   PostfetchError,
+  selectSizedGroups,
   string,
+  type PostComment,
   type PostMetadata,
   type PostfetchReason,
   type YoutubeExtra,
@@ -17,7 +21,7 @@ import {
   type MediaItem,
   type MediaClip,
 } from "./internal";
-import { parseMaster } from "./hls";
+import { cachePlaylistText, parseMaster } from "./hls";
 
 const iosProducerClient = {
   clientName: "IOS_PRODUCER",
@@ -58,15 +62,18 @@ export async function resolveYoutube(input: ResolveContext): Promise<PostfetchRe
       "x-youtube-client-version": iosProducerClient.clientVersion,
     });
     const sizing = clipSizing(input, lengthSeconds(payload));
-    const streams = selectStreams(payload, input.preferredWidth, sizing.tryMaxBytes);
+    const streams = await selectStreams(input.net, payload, input.preferredWidth, headers, id, sizing.tryMaxBytes, sizing.clip);
     if (!streams) {
       throw new Error("YouTube mp4 stream not found");
     }
     // A successful player response can still contain CDN URLs that return 403.
     // Check the actual GET and cancel its body: HEAD/Range probes can succeed
     // even when YouTube rejects the full download.
-    await Promise.all([streams.video, streams.audio].filter((url): url is string => url !== null).map((url) => probeStream(input.net, url, headers)));
-    return youtubeResult(id, payload, streams, headers, sizing.clip);
+    const [, comments] = await Promise.all([
+      Promise.all([streams.video, streams.audio].filter((url): url is string => url !== null).map((url) => probeStream(input.net, url, headers))),
+      youtubeComments(input.net, id, input.comments),
+    ]);
+    return youtubeResult(id, payload, streams, headers, sizing.clip, comments);
   } catch (primaryError) {
     try {
       return await resolveVisionOs(input, id);
@@ -106,6 +113,7 @@ async function youtubePlayer(net: Net, body: Json, headers: HeadersInit): Promis
     body: JSON.stringify(body), headers, method: "POST",
   });
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     throw new Error(`YouTube player failed: ${response.status}`);
   }
   const payload = await response.json();
@@ -123,6 +131,7 @@ function youtubeResult(
   streams: { video: string; audio: string | null; hls?: boolean },
   headers: HeadersInit,
   clip: MediaClip | undefined,
+  comments: PostComment[] = [],
 ): PostfetchResult {
   const title = object(payload) && object(payload.videoDetails) ? string(payload.videoDetails.title) : null;
   const media: MediaItem = {
@@ -137,7 +146,7 @@ function youtubeResult(
     ...(streams.audio ? { audio: { headers, url: streams.audio } } : {}),
     ...(clip ? { clip } : {}),
   };
-  return { archiveFilename: filename(`youtube_${id}.zip`), comments: [], id, items: [media], metadata: youtubeMetadata(payload), platform: "youtube" };
+  return { archiveFilename: filename(`youtube_${id}.zip`), comments, id, items: [media], metadata: youtubeMetadata(payload), platform: "youtube" };
 }
 
 // A requested window is clamped to the video, and the byte cap is scaled to the
@@ -187,6 +196,7 @@ async function resolveVisionOs(input: ResolveContext, id: string): Promise<Postf
   }
   const response = await input.net(manifestUrl, { headers });
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     throw new Error(`YouTube HLS manifest failed: ${response.status}`);
   }
   const master = parseMaster(await response.text(), manifestUrl, { preferOriginalAudio: true });
@@ -214,12 +224,147 @@ async function resolveVisionOs(input: ResolveContext, id: string): Promise<Postf
   }
   const playlist = await input.net(variant.url, { headers });
   if (!playlist.ok) {
+    await playlist.body?.cancel().catch(() => {});
     throw new Error(`YouTube HLS playlist failed: ${playlist.status}`);
   }
-  if (!(await playlist.text()).includes("#EXT-X-MAP:")) {
+  const playlistText = await playlist.text();
+  if (!playlistText.includes("#EXT-X-MAP:")) {
     throw new Error("YouTube HLS video is not fragmented MP4");
   }
-  return youtubeResult(id, payload, { video: variant.url, audio: master.audio[variant.audioGroup], hls: true }, headers, sizing.clip);
+  cachePlaylistText(input.fetch, variant.url, playlistText);
+  const comments = await youtubeComments(input.net, id, input.comments);
+  return youtubeResult(id, payload, { video: variant.url, audio: master.audio[variant.audioGroup], hls: true }, headers, sizing.clip, comments);
+}
+
+const webCommentsClient = {
+  clientName: "WEB",
+  clientVersion: "2.20250101.00.00",
+  hl: "en",
+  gl: "US",
+};
+
+async function youtubeComments(net: Net, videoId: string, limit: number | undefined): Promise<PostComment[]> {
+  if (!limit || !Number.isSafeInteger(limit) || limit <= 0) return [];
+  try {
+    const headers = { "content-type": "application/json", "user-agent": visionOsClient.userAgent };
+    const nextResp = await net("https://www.youtube.com/youtubei/v1/next?prettyPrint=false", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ videoId, context: { client: webCommentsClient } }),
+    }, 1);
+    if (!nextResp.ok) {
+      await nextResp.body?.cancel().catch(() => {});
+      return [];
+    }
+    const nextPayload: unknown = await nextResp.json().catch(() => null);
+    const token = extractCommentContinuation(nextPayload);
+    if (!token) return [];
+
+    const pageResp = await net("https://www.youtube.com/youtubei/v1/next?prettyPrint=false", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ continuation: token, context: { client: webCommentsClient } }),
+    }, 1);
+    if (!pageResp.ok) {
+      await pageResp.body?.cancel().catch(() => {});
+      return [];
+    }
+    const pagePayload: unknown = await pageResp.json().catch(() => null);
+    return parseYoutubeComments(pagePayload, videoId, limit);
+  } catch {
+    return [];
+  }
+}
+
+function extractCommentContinuation(payload: unknown): string | null {
+  if (!object(payload) || !Array.isArray(payload.engagementPanels)) return null;
+  for (const panel of payload.engagementPanels) {
+    const renderer = object(panel) && object(panel.engagementPanelSectionListRenderer)
+      ? panel.engagementPanelSectionListRenderer
+      : null;
+    if (!renderer || renderer.panelIdentifier !== "engagement-panel-comments-section") continue;
+    const content = object(renderer.content) && object(renderer.content.sectionListRenderer)
+      ? renderer.content.sectionListRenderer
+      : null;
+    const sections = content && Array.isArray(content.contents) ? content.contents : [];
+    for (const section of sections) {
+      const items = object(section) && object(section.itemSectionRenderer) && Array.isArray(section.itemSectionRenderer.contents)
+        ? section.itemSectionRenderer.contents
+        : [];
+      for (const item of items) {
+        const cont = object(item) && object(item.continuationItemRenderer) ? item.continuationItemRenderer : null;
+        const endpoint = cont && object(cont.continuationEndpoint) ? cont.continuationEndpoint : null;
+        const cmd = endpoint && object(endpoint.continuationCommand) ? endpoint.continuationCommand : null;
+        const token = cmd ? string(cmd.token) : null;
+        if (token) return token;
+      }
+    }
+  }
+  return null;
+}
+
+function parseYoutubeComments(payload: unknown, videoId: string, limit: number): PostComment[] {
+  const updates = object(payload) && object(payload.frameworkUpdates) ? payload.frameworkUpdates : null;
+  const batch = updates && object(updates.entityBatchUpdate) ? updates.entityBatchUpdate : null;
+  const mutations = batch && Array.isArray(batch.mutations) ? batch.mutations.filter(object) : [];
+  const creatorComments: PostComment[] = [];
+  const otherComments: PostComment[] = [];
+  const seen = new Set<string>();
+
+  for (const mutation of mutations) {
+    const entity = object(mutation.payload) && object(mutation.payload.commentEntityPayload)
+      ? mutation.payload.commentEntityPayload
+      : null;
+    if (!entity) continue;
+    const props = object(entity.properties) ? entity.properties : null;
+    const commentId = props ? string(props.commentId) : null;
+    const content = props && object(props.content) ? string(props.content.content) : null;
+    if (!commentId || !content || seen.has(commentId)) continue;
+    seen.add(commentId);
+    const author = object(entity.author) ? entity.author : null;
+    const rawName = author ? string(author.displayName) : null;
+    const handle = rawName?.startsWith("@") ? rawName.slice(1) : undefined;
+    const rawAvatar = author ? string(author.avatarThumbnailUrl) : null;
+    const avatar = rawAvatar && isHttpUrl(rawAvatar) ? rawAvatar : undefined;
+    const toolbar = object(entity.toolbar) ? entity.toolbar : null;
+    const likes = toolbar ? parseCompactCount(toolbar.likeCountNotliked ?? toolbar.likeCountA11y) : undefined;
+    const comment: PostComment = {
+      id: commentId,
+      url: `https://www.youtube.com/watch?v=${videoId}&lc=${encodeURIComponent(commentId)}`,
+      items: [],
+      metadata: {
+        text: content,
+        author: rawName || avatar
+          ? {
+              ...(handle ? { handle } : {}),
+              ...(rawName && rawName !== `@${handle}` ? { name: rawName } : {}),
+              verified: author ? bool(author.isVerified) : undefined,
+              ...(avatar ? { avatar } : {}),
+            }
+          : undefined,
+        likeCount: likes,
+      },
+    };
+    if (author?.isCreator === true) {
+      creatorComments.push(comment);
+    } else {
+      otherComments.push(comment);
+    }
+  }
+  return [...creatorComments, ...otherComments].slice(0, limit);
+}
+
+function parseCompactCount(value: unknown): number | undefined {
+  const exact = count(value);
+  if (exact !== undefined) return exact;
+  if (typeof value !== "string") return undefined;
+  const match = value.trim().match(/^(\d+(?:\.\d+)?)\s*([KMB])?$/i);
+  if (!match) return undefined;
+  const base = Number(match[1]);
+  const suffix = match[2]?.toUpperCase();
+  const mult = suffix === "K" ? 1_000 : suffix === "M" ? 1_000_000 : suffix === "B" ? 1_000_000_000 : 1;
+  const total = Math.round(base * mult);
+  return Number.isSafeInteger(total) && total >= 0 ? total : undefined;
 }
 
 function lengthSeconds(payload: unknown): number | undefined {
@@ -254,19 +399,66 @@ export function youtubeMetadata(payload: unknown): PostMetadata & { extra?: Yout
 // Adaptive H.264 video and AAC audio go up to 1080p with direct URLs; merging them
 // beats the progressive formats (capped at 360-720p). The progressive single-file
 // stream is the fallback when a separate-stream pair is unavailable.
-function selectStreams(payload: unknown, preferredWidth: number, tryMaxBytes?: number): { video: string; audio: string | null } | null {
+async function selectStreams(
+  net: Net,
+  payload: unknown,
+  preferredWidth: number,
+  headers: HeadersInit,
+  id: string,
+  tryMaxBytes?: number,
+  clip?: MediaClip,
+): Promise<{ video: string; audio: string | null } | null> {
   const adaptive = adaptiveFormats(payload);
   const paired = bestSizedPair(adaptive, preferredWidth, tryMaxBytes);
   if (paired) {
     return paired;
   }
-  const video = bestVideo(adaptive, preferredWidth);
+  const videos = orderedAdaptiveVideos(adaptive, preferredWidth);
   const audio = bestAudio(adaptive);
-  if (video && audio) {
-    return { video, audio };
+  if (videos.length > 0 && audio) {
+    if (tryMaxBytes !== undefined && !clip && videos.length > 1) {
+      const candidates = videos.map((video, index) => ({
+        quality: video.width > 0 ? video.width : videos.length - index,
+        item: {
+          audio: { headers, url: audio },
+          filename: filename(`youtube_${id}.mp4`),
+          headers,
+          id,
+          kind: "video" as const,
+          mime: "video/mp4",
+          platform: "youtube" as const,
+          url: video.url,
+        },
+      }));
+      const [chosen] = await selectSizedGroups(net, [candidates], tryMaxBytes);
+      return { video: chosen.url, audio };
+    }
+    return { video: videos[0].url, audio };
   }
   const progressive = selectFormat(payload);
   return progressive ? { video: progressive, audio: null } : null;
+}
+
+function orderedAdaptiveVideos(formats: Json[], preferredWidth: number): Array<{ url: string; width: number }> {
+  const seen = new Set<string>();
+  const entries: Array<{ url: string; width: number }> = [];
+  for (const format of formats) {
+    const mimeType = string(format.mimeType);
+    const url = string(format.url);
+    if (!url || seen.has(url) || mimeType?.startsWith("video/mp4") !== true || !mimeType.includes("avc1")) {
+      continue;
+    }
+    seen.add(url);
+    entries.push({ url, width: number(format.width) ?? 0 });
+  }
+  if (entries.length <= 1) return entries;
+  const best = entries.reduce((current, candidate) =>
+    Math.abs(candidate.width - preferredWidth) < Math.abs(current.width - preferredWidth) ? candidate : current,
+  );
+  const rest = entries
+    .filter((entry) => entry.url !== best.url)
+    .sort((left, right) => right.width - left.width);
+  return [best, ...rest];
 }
 
 function bestSizedPair(formats: Json[], preferredWidth: number, tryMaxBytes?: number): { video: string; audio: string } | null {
@@ -307,22 +499,6 @@ function adaptiveFormats(payload: unknown): Json[] {
   const root = object(payload) ? payload : null;
   const streaming = root && object(root.streamingData) ? root.streamingData : null;
   return streaming && Array.isArray(streaming.adaptiveFormats) ? streaming.adaptiveFormats.filter(object) : [];
-}
-
-function bestVideo(formats: Json[], preferredWidth: number): string | null {
-  const candidates = formats.filter((format) => {
-    const mimeType = string(format.mimeType);
-    return Boolean(string(format.url)) && mimeType?.startsWith("video/mp4") === true && mimeType.includes("avc1");
-  });
-  const best = candidates.reduce<Json | null>((current, format) => {
-    if (!current) {
-      return format;
-    }
-    const width = number(format.width) ?? 0;
-    const currentWidth = number(current.width) ?? 0;
-    return Math.abs(width - preferredWidth) < Math.abs(currentWidth - preferredWidth) ? format : current;
-  }, null);
-  return best ? string(best.url) : null;
 }
 
 function bestAudio(formats: Json[]): string | null {

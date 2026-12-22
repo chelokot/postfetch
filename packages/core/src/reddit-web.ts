@@ -1,5 +1,5 @@
 import { browserUserAgent } from "./fingerprint";
-import type { Json, Net } from "./internal";
+import { decodeHtml, type Json, type Net } from "./internal";
 
 export type RedditPage = { url: string; html: string; userAgent: string; cookies: string[]; ok: boolean };
 
@@ -338,13 +338,4 @@ function attributes(tag: string): Record<string, string> {
     result[match[1].toLowerCase()] = decodeHtml(match[2] ?? match[3] ?? "");
   }
   return result;
-}
-
-function decodeHtml(input: string): string {
-  const named: Record<string, string> = { amp: "&", apos: "'", gt: ">", lt: "<", nbsp: " ", quot: '"' };
-  return input.replace(/&(#x[\da-f]+|#\d+|amp|apos|gt|lt|nbsp|quot);/gi, (entity, code: string) => {
-    if (!code.startsWith("#")) return named[code.toLowerCase()] ?? entity;
-    const value = code[1]?.toLowerCase() === "x" ? Number.parseInt(code.slice(2), 16) : Number.parseInt(code.slice(1), 10);
-    return Number.isSafeInteger(value) && value <= 0x10ffff ? String.fromCodePoint(value) : entity;
-  });
 }

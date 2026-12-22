@@ -34,6 +34,10 @@ export {
 } from "./download";
 export { PostfetchError } from "./internal";
 export type {
+  BlueskyExtra,
+  BlueskyQuotedPost,
+  CoubExtra,
+  ImgurExtra,
   InstagramExtra,
   MediaClip,
   MediaItem,
@@ -47,12 +51,19 @@ export type {
   PostfetchResult,
   PostMetadata,
   RedditExtra,
+  RedgifsExtra,
   SoundcloudExtra,
   SpotifyExtra,
+  StreamableExtra,
   ThreadsExtra,
   ThreadsQuotedPost,
   TiktokExtra,
+  TwitchExtra,
+  TwitterCommunityNote,
   TwitterExtra,
+  TwitterPoll,
+  TwitterPollChoice,
   TwitterQuotedTweet,
+  VimeoExtra,
   YoutubeExtra,
 } from "./internal";

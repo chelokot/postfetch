@@ -2,9 +2,12 @@ import {
   asUrl,
   count,
   filename,
+  imageFormatFromUrl,
   isoFromDateString,
   number,
   object,
+  PostfetchError,
+  selectSizedGroups,
   string,
   type PinterestExtra,
   type PostMetadata,
@@ -13,9 +16,12 @@ import {
   type Net,
   type PostfetchResult,
   type MediaItem,
+  type SizedCandidate,
 } from "./internal";
 import { browserUserAgent } from "./fingerprint";
 import { isMasterPlaylist, parseMaster, type HlsVariant } from "./hls";
+
+const PINTEREST_HOST = /^(?:[a-z0-9-]+\.)*pinterest\.[a-z]{2,}(?:\.[a-z]{2,})?$/i;
 
 export async function resolvePinterest(input: ResolveContext): Promise<PostfetchResult> {
   const id = await pinId(input.net, input.url);
@@ -57,7 +63,12 @@ async function pinId(net: Net, input: string): Promise<string> {
     return direct;
   }
   const response = await net(input, { headers: { "user-agent": browserUserAgent() } }, 1);
-  const resolved = parsePin(response.url);
+  await response.body?.cancel().catch(() => {});
+  const resolvedUrl = asUrl(response.url || input);
+  if (!PINTEREST_HOST.test(resolvedUrl.hostname) && resolvedUrl.hostname.toLowerCase() !== "pin.it") {
+    throw new PostfetchError(400, "Pinterest shortlink redirected off Pinterest");
+  }
+  const resolved = parsePin(resolvedUrl.href);
   if (!resolved) {
     throw new Error("Pinterest pin id not found");
   }
@@ -86,6 +97,7 @@ async function pinResource(net: Net, id: string): Promise<Json> {
     },
   });
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     throw new Error(`Pinterest resource failed: ${response.status}`);
   }
   const payload = await response.json().catch(() => null);
@@ -110,13 +122,15 @@ async function mediaItems(input: ResolveContext, pin: Json, id: string): Promise
 }
 
 async function standardVideo(input: ResolveContext, pin: Json, id: string): Promise<MediaItem[]> {
-  const item = await videoFromList(input, id, null, videoList(object(pin.videos) ? pin.videos : null));
-  return item ? [item] : [];
+  const candidates = await videoCandidatesFromList(input, id, null, videoList(object(pin.videos) ? pin.videos : null));
+  if (candidates.length === 0) return [];
+  return input.tryMaxBytes === undefined
+    ? [candidates[0].item]
+    : selectSizedGroups(input.net, [candidates], input.tryMaxBytes);
 }
 
 // Idea pins carry their media as story blocks, usually as HLS rather than a
-// progressive file. Each video block is resolved to its best rendition; only a
-// block with neither a progressive nor an HLS stream is treated as undownloadable.
+// progressive file. Each video block is resolved concurrently to its best rendition.
 async function storyItems(input: ResolveContext, pin: Json, id: string): Promise<MediaItem[]> {
   const story = object(pin.story_pin_data) ? pin.story_pin_data : null;
   if (!story) {
@@ -125,15 +139,16 @@ async function storyItems(input: ResolveContext, pin: Json, id: string): Promise
   const pages = Array.isArray(story.pages) ? story.pages.filter(object) : [];
   const blocks = pages.flatMap((page) => (Array.isArray(page.blocks) ? page.blocks.filter(object) : []));
   const videoBlocks = blocks.filter((block) => object(block.video));
-  const videos: MediaItem[] = [];
-  for (const [index, block] of videoBlocks.entries()) {
-    const item = await videoFromList(input, id, index + 1, videoList(object(block.video) ? block.video : null));
-    if (item) {
-      videos.push(item);
-    }
-  }
-  if (videos.length > 0) {
-    return videos;
+  const resolved = await Promise.all(
+    videoBlocks.map((block, index) =>
+      videoCandidatesFromList(input, id, index + 1, videoList(object(block.video) ? block.video : null)),
+    ),
+  );
+  const groups = resolved.filter((candidates) => candidates.length > 0);
+  if (groups.length > 0) {
+    return input.tryMaxBytes === undefined
+      ? groups.map((group) => group[0].item)
+      : selectSizedGroups(input.net, groups, input.tryMaxBytes);
   }
   if (videoBlocks.length > 0) {
     throw new Error("Pinterest idea pin video has no downloadable rendition");
@@ -143,13 +158,23 @@ async function storyItems(input: ResolveContext, pin: Json, id: string): Promise
 
 // Prefer a progressive mp4; fall back to the HLS master, picking the variant
 // nearest the preferred width and pairing it with its audio group.
-async function videoFromList(input: ResolveContext, id: string, index: number | null, renditions: Json[]): Promise<MediaItem | null> {
-  const progressive = progressiveMp4(renditions);
-  if (progressive) {
-    return videoItem(id, index, progressive);
+async function videoCandidatesFromList(
+  input: ResolveContext,
+  id: string,
+  index: number | null,
+  renditions: Json[],
+): Promise<SizedCandidate[]> {
+  const progressive = orderedProgressiveMp4s(renditions, input.preferredWidth);
+  if (progressive.length > 0) {
+    return progressive.map((entry, rank) => ({
+      quality: entry.width || progressive.length - rank,
+      item: videoItem(id, index, entry.url),
+    }));
   }
   const master = hlsUrl(renditions);
-  return master ? hlsVideoItem(input.net, id, index, master, input.preferredWidth) : null;
+  if (!master) return [];
+  const item = await hlsVideoItem(input.net, id, index, master, input.preferredWidth);
+  return [{ item, quality: 0 }];
 }
 
 async function hlsVideoItem(net: Net, id: string, index: number | null, masterUrl: string, preferredWidth: number): Promise<MediaItem> {
@@ -167,6 +192,7 @@ async function hlsVideoItem(net: Net, id: string, index: number | null, masterUr
   };
   const response = await net(masterUrl, { headers });
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     throw new Error(`Pinterest HLS failed: ${response.status}`);
   }
   const playlist = await response.text();
@@ -202,13 +228,14 @@ function imageItems(pin: Json, id: string): MediaItem[] {
   if (!url) {
     return [];
   }
+  const { extension, mime } = imageFormatFromUrl(url);
   return [
     {
-      filename: filename(`pinterest_${id}.${imageExtension(url)}`),
+      filename: filename(`pinterest_${id}.${extension}`),
       headers: { "user-agent": browserUserAgent() },
       id,
       kind: "image",
-      mime: imageMime(url),
+      mime,
       platform: "pinterest",
       url,
     },
@@ -220,14 +247,26 @@ function videoList(videos: Json | null): Json[] {
   return list ? Object.values(list).filter(object) : [];
 }
 
-function progressiveMp4(renditions: Json[]): string | null {
-  const mp4s = renditions.filter((rendition) => string(rendition.url)?.toLowerCase().endsWith(".mp4"));
-  const best = mp4s.reduce<Json | null>((current, rendition) => {
-    const width = number(rendition.width) ?? 0;
-    const currentWidth = current ? number(current.width) ?? 0 : -1;
-    return width > currentWidth ? rendition : current;
-  }, null);
-  return best ? string(best.url) : null;
+function orderedProgressiveMp4s(renditions: Json[], preferredWidth: number): Array<{ url: string; width: number }> {
+  const seen = new Set<string>();
+  const mp4s: Array<{ url: string; width: number }> = [];
+  for (const rendition of renditions) {
+    const url = string(rendition.url);
+    if (!url || !url.toLowerCase().endsWith(".mp4") || seen.has(url)) continue;
+    seen.add(url);
+    mp4s.push({ url, width: number(rendition.width) ?? 0 });
+  }
+  if (mp4s.length <= 1) return mp4s;
+  const best = mp4s.reduce((current, candidate) => {
+    if (candidate.width > 0 && current.width > 0) {
+      return Math.abs(candidate.width - preferredWidth) < Math.abs(current.width - preferredWidth) ? candidate : current;
+    }
+    return candidate.width > current.width ? candidate : current;
+  });
+  const rest = mp4s
+    .filter((entry) => entry.url !== best.url)
+    .sort((left, right) => right.width - left.width);
+  return [best, ...rest];
 }
 
 function videoItem(id: string, index: number | null, url: string): MediaItem {
@@ -241,23 +280,4 @@ function videoItem(id: string, index: number | null, url: string): MediaItem {
     platform: "pinterest",
     url,
   };
-}
-
-function imageExtension(url: string): string {
-  const extension = asUrl(url).pathname.match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase();
-  return extension === "png" || extension === "webp" || extension === "gif" ? extension : "jpg";
-}
-
-function imageMime(url: string): string {
-  const extension = imageExtension(url);
-  if (extension === "png") {
-    return "image/png";
-  }
-  if (extension === "webp") {
-    return "image/webp";
-  }
-  if (extension === "gif") {
-    return "image/gif";
-  }
-  return "image/jpeg";
 }

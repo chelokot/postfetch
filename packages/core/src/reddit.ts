@@ -3,9 +3,11 @@ import {
   bool,
   count,
   filename,
+  hostMatches,
   isoFromEpochSeconds,
   number,
   object,
+  selectSizedGroups,
   string,
   type PostMetadata,
   type PostComment,
@@ -15,25 +17,37 @@ import {
   type Net,
   type PostfetchResult,
   type MediaItem,
+  type SizedCandidate,
 } from "./internal";
+import { resolveCoub } from "./coub";
 import { browserUserAgent } from "./fingerprint";
+import { resolveImgur } from "./imgur";
 import { fetchWebPost, fetchEmbeddedPost, fetchRssPost, readWebPage, type RedditPage } from "./reddit-web";
+import { resolveRedgifs } from "./redgifs";
 import { ReplyTree } from "./reply-tree";
+import { resolveStreamable } from "./streamable";
 
 // The installed-app token can still be issued while both OAuth post routes
 // reject it with Reddit's network-security page. Keep the public page as a
 // fallback rather than treating a successful token request as API availability.
 const installedClientId = "ohXpoqrZYub1kg";
+const MAX_COMMENT_PAGES = 15;
+const tokenCache = new WeakMap<typeof fetch, { expiresAt: number; token: string }>();
 
 export async function resolveReddit(input: ResolveContext): Promise<PostfetchResult> {
-  const { id, url, page } = await postId(input.net, input.url);
-  const token = await appToken(input.net);
-  const post = await fetchPost(input.net, token, id, url, page);
+  const [{ id, url, page }, token] = await Promise.all([
+    postId(input.net, input.url),
+    appToken(input.fetch, input.net),
+  ]);
+  const post = await fetchPost(input.fetch, input.net, token, id, url, page);
   // A text post is a valid result with metadata and no media — fetchPost has
   // already thrown if the post itself is missing, so empty items here mean a
   // self/text post, not a failure.
-  const items = await mediaItems(input, post, id);
-  return { archiveFilename: filename(`reddit_${id}.zip`), comments: await redditComments(input, token, id, redditAuthor(post.author)), id, items, metadata: redditMetadata(post), platform: "reddit" };
+  const [items, comments] = await Promise.all([
+    mediaItems(input, post, id),
+    redditComments(input, token, id, redditAuthor(post.author)),
+  ]);
+  return { archiveFilename: filename(`reddit_${id}.zip`), comments, id, items, metadata: redditMetadata(post), platform: "reddit" };
 }
 
 export function redditMetadata(post: Json): PostMetadata & { extra?: RedditExtra } {
@@ -80,7 +94,11 @@ function parseId(input: string): string | null {
   return url.pathname.match(/\/comments\/([a-z0-9]+)/i)?.[1] ?? null;
 }
 
-async function appToken(net: Net): Promise<string> {
+async function appToken(baseFetch: typeof fetch, net: Net, forceRefresh = false): Promise<string> {
+  const cached = !forceRefresh ? tokenCache.get(baseFetch) : undefined;
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.token;
+  }
   const response = await net("https://www.reddit.com/api/v1/access_token", {
     body: "grant_type=https://oauth.reddit.com/grants/installed_client&device_id=DO_NOT_TRACK_THIS_DEVICE",
     headers: {
@@ -91,6 +109,7 @@ async function appToken(net: Net): Promise<string> {
     method: "POST",
   });
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     throw new Error(`Reddit auth failed: ${response.status}`);
   }
   const payload = await response.json().catch(() => null);
@@ -98,12 +117,22 @@ async function appToken(net: Net): Promise<string> {
   if (!token) {
     throw new Error("Reddit token not found");
   }
+  const expiresIn = object(payload) ? number(payload.expires_in) : null;
+  const ttlMs = expiresIn && expiresIn > 120 ? (expiresIn - 60) * 1000 : 3_000_000;
+  tokenCache.set(baseFetch, { expiresAt: Date.now() + ttlMs, token });
   return token;
 }
 
-async function fetchPost(net: Net, token: string, id: string, url: string, page?: RedditPage): Promise<Json> {
-  const headers = { authorization: `Bearer ${token}`, "user-agent": browserUserAgent() };
+async function fetchPost(baseFetch: typeof fetch, net: Net, initialToken: string, id: string, url: string, page?: RedditPage): Promise<Json> {
+  let token = initialToken;
+  let headers = { authorization: `Bearer ${token}`, "user-agent": browserUserAgent() };
   let response = await net(`https://oauth.reddit.com/comments/${id}?raw_json=1&limit=1`, { headers });
+  if (response.status === 401) {
+    await response.body?.cancel().catch(() => {});
+    token = await appToken(baseFetch, net, true);
+    headers = { authorization: `Bearer ${token}`, "user-agent": browserUserAgent() };
+    response = await net(`https://oauth.reddit.com/comments/${id}?raw_json=1&limit=1`, { headers });
+  }
   // Reddit can block the comments route while still allowing direct post
   // listings with the same token. This route returns the post, not its replies.
   if (response.status === 403) {
@@ -146,7 +175,35 @@ async function mediaItems(input: ResolveContext, post: Json, id: string): Promis
   if (inherited.length > 0) {
     return inherited;
   }
+  const external = await externalMediaItems(input, post) ?? (parent ? await externalMediaItems(input, parent) : null);
+  if (external && external.length > 0) {
+    return external;
+  }
   return linkPreviewItems(post, id).concat(parent ? linkPreviewItems(parent, id) : []).slice(0, 1);
+}
+
+async function externalMediaItems(input: ResolveContext, post: Json): Promise<MediaItem[] | null> {
+  if (post.is_self === true) return null;
+  const destination = string(post.url_overridden_by_dest) ?? string(post.url);
+  if (!destination) return null;
+  let host: string;
+  try {
+    const parsed = new URL(destination);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    host = parsed.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  const childContext: ResolveContext = { ...input, comments: undefined, url: destination };
+  try {
+    if (hostMatches(host, "redgifs.com")) return (await resolveRedgifs(childContext)).items;
+    if (hostMatches(host, "streamable.com")) return (await resolveStreamable(childContext)).items;
+    if (hostMatches(host, "imgur.com")) return (await resolveImgur(childContext)).items;
+    if (hostMatches(host, "coub.com")) return (await resolveCoub(childContext)).items;
+  } catch {
+    // Fall back to standard Reddit link preview when an external host is unavailable.
+  }
+  return null;
 }
 
 async function extract(input: ResolveContext, post: Json, id: string): Promise<MediaItem[]> {
@@ -166,20 +223,28 @@ async function galleryMedia(input: ResolveContext, post: Json, id: string): Prom
   if (!Object.values(metadata).some((meta) => object(meta) && meta.e === "RedditVideo")) return galleryItems(post, id);
   const data = object(post.gallery_data) ? post.gallery_data : null;
   const order = data && Array.isArray(data.items) ? data.items.filter(object) : [];
-  const items: MediaItem[] = [];
-  for (const [index, entry] of order.entries()) {
-    const key = string(entry.media_id);
-    const meta = key && object(metadata[key]) ? metadata[key] : null;
-    if (meta?.e === "RedditVideo") {
-      const videos = await videoItems(input, { secure_media: { reddit_video: { dash_url: meta.dashUrl } } }, id);
-      if (!videos.length) throw new Error("Reddit gallery video unavailable");
-      items.push(...videos.map((video) => ({ ...video, filename: filename(`reddit_${id}_${index + 1}.mp4`) })));
-    } else {
+  const resolvedGroups = await Promise.all(
+    order.map(async (entry, index): Promise<SizedCandidate[][]> => {
+      const key = string(entry.media_id);
+      const meta = key && object(metadata[key]) ? metadata[key] : null;
+      if (meta?.e === "RedditVideo") {
+        const videoGroups = await videoCandidateGroups(input, { secure_media: { reddit_video: { dash_url: meta.dashUrl } } }, id);
+        if (!videoGroups.length) throw new Error("Reddit gallery video unavailable");
+        return videoGroups.map((group) =>
+          group.map((candidate) => ({
+            ...candidate,
+            item: { ...candidate.item, filename: filename(`reddit_${id}_${index + 1}.mp4`) },
+          })),
+        );
+      }
       // Retain the original position in filenames when videos split the images.
-      items.push(...galleryItems({ ...post, gallery_data: { items: [entry] } }, id, index + 1));
-    }
-  }
-  return items;
+      return galleryItems({ ...post, gallery_data: { items: [entry] } }, id, index + 1).map((item) => [{ item, quality: 0 }]);
+    }),
+  );
+  const groups = resolvedGroups.flat();
+  return input.tryMaxBytes === undefined
+    ? groups.map((group) => group[0].item)
+    : selectSizedGroups(input.net, groups, input.tryMaxBytes);
 }
 
 function galleryItems(post: Json, id: string, startIndex = 1): MediaItem[] {
@@ -205,6 +270,14 @@ function galleryItems(post: Json, id: string, startIndex = 1): MediaItem[] {
 type Rendition = { width: number | null; bandwidth: number; base: string };
 
 async function videoItems(input: ResolveContext, post: Json, id: string): Promise<MediaItem[]> {
+  const groups = await videoCandidateGroups(input, post, id);
+  if (groups.length === 0) return [];
+  return input.tryMaxBytes === undefined
+    ? groups.map((group) => group[0].item)
+    : selectSizedGroups(input.net, groups, input.tryMaxBytes);
+}
+
+async function videoCandidateGroups(input: ResolveContext, post: Json, id: string): Promise<SizedCandidate[][]> {
   const media = redditVideo(post);
   const fallback = media ? string(media.fallback_url) : null;
   if (!media) {
@@ -217,13 +290,16 @@ async function videoItems(input: ResolveContext, post: Json, id: string): Promis
   if (!fallback && dashUrl) {
     const streams = await dashStreams(input.net, dashUrl, input.preferredWidth, true);
     if (!streams) throw new Error("Reddit DASH manifest unavailable for muxing");
-    return [streams.audio
-      ? muxedVideoItem(id, streams.video, streams.audio)
-      : mediaItem(id, null, "video", "video/mp4", streams.video)];
+    return [streams.videos.map((video) => ({
+      quality: video.bandwidth || (video.width ?? 0),
+      item: streams.audio
+        ? muxedVideoItem(id, video.url, streams.audio)
+        : mediaItem(id, null, "video", "video/mp4", video.url),
+    }))];
   }
   if (!fallback) return [];
   if (media.has_audio !== true) {
-    return [mediaItem(id, null, "video", "video/mp4", fallback)];
+    return [[{ item: mediaItem(id, null, "video", "video/mp4", fallback), quality: 0 }]];
   }
   // The fallback stream is video-only; reddit keeps audio in a separate DASH
   // rendition, so a complete file is the video and audio streams merged.
@@ -231,39 +307,57 @@ async function videoItems(input: ResolveContext, post: Json, id: string): Promis
   if (!streams?.audio) {
     throw new Error("Reddit DASH manifest unavailable for muxing");
   }
-  return [muxedVideoItem(id, streams.video, streams.audio)];
+  return [streams.videos.map((video) => ({
+    quality: video.bandwidth || (video.width ?? 0),
+    item: muxedVideoItem(id, video.url, streams.audio!),
+  }))];
 }
 
-async function dashStreams(net: Net, dashUrl: string, preferredWidth: number, allowSilent = false): Promise<{ video: string; audio?: string } | null> {
+async function dashStreams(
+  net: Net,
+  dashUrl: string,
+  preferredWidth: number,
+  allowSilent = false,
+): Promise<{ videos: Array<{ bandwidth: number; url: string; width: number | null }>; audio?: string } | null> {
   const response = await net(dashUrl, { headers: { "user-agent": browserUserAgent() } });
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     return null;
   }
   const manifest = await response.text();
   const base = dashUrl.slice(0, dashUrl.lastIndexOf("/") + 1);
   const query = dashUrl.includes("?") ? dashUrl.slice(dashUrl.indexOf("?")) : "";
-  const video = videoRendition(manifest, preferredWidth);
+  const videos = orderedVideoRenditions(manifest, preferredWidth);
   const audio = audioRendition(manifest);
-  if (!video || (!audio && !allowSilent)) {
+  if (videos.length === 0 || (!audio && !allowSilent)) {
     return null;
   }
-  return { video: `${base}${video}${query}`, ...(audio ? { audio: `${base}${audio}${query}` } : {}) };
+  return {
+    videos: videos.map((video) => ({ bandwidth: video.bandwidth, url: `${base}${video.base}${query}`, width: video.width })),
+    ...(audio ? { audio: `${base}${audio}${query}` } : {}),
+  };
 }
 
-function videoRendition(manifest: string, preferredWidth: number): string | null {
+function orderedVideoRenditions(manifest: string, preferredWidth: number): Rendition[] {
   const renditions = renditionsOf(manifest, false);
   const sized = renditions.filter((rendition) => rendition.width !== null);
   const pool = sized.length > 0 ? sized : renditions;
-  const best = pool.reduce<Rendition | null>((current, rendition) => {
-    if (!current) {
-      return rendition;
-    }
+  if (pool.length <= 1) return pool;
+  const best = pool.reduce((current, rendition) => {
     if (rendition.width !== null && current.width !== null) {
       return Math.abs(rendition.width - preferredWidth) < Math.abs(current.width - preferredWidth) ? rendition : current;
     }
     return rendition.bandwidth > current.bandwidth ? rendition : current;
-  }, null);
-  return best ? best.base : null;
+  });
+  const seen = new Set([best.base]);
+  const rest = pool
+    .filter((rendition) => {
+      if (seen.has(rendition.base)) return false;
+      seen.add(rendition.base);
+      return true;
+    })
+    .sort((left, right) => (right.width ?? 0) - (left.width ?? 0) || right.bandwidth - left.bandwidth);
+  return [best, ...rest];
 }
 
 function audioRendition(manifest: string): string | null {
@@ -478,8 +572,11 @@ async function redditComments(input: ResolveContext, token: string, id: string, 
     if (!response.ok) throw new Error("Reddit comments failed");
     collect(commentListing(await response.json()));
 
+    let pagesFetched = 0;
     for (const parentId of tree.authorParents()) {
+      if (pagesFetched >= MAX_COMMENT_PAGES) break;
       if (continuations.has(parentId)) {
+        pagesFetched += 1;
         const thread = await input.net(`${url}/_/${parentId.slice(3)}?${query}&context=0`, { headers }, 1);
         if (thread.status === 403) {
           await thread.body?.cancel();
@@ -490,7 +587,8 @@ async function redditComments(input: ResolveContext, token: string, id: string, 
       }
 
       const children = pending.get(parentId) ?? [];
-      while (children.length > 0 && (author || tree.children().length < limit)) {
+      while (children.length > 0 && pagesFetched < MAX_COMMENT_PAGES && (author || tree.children().length < limit)) {
+        pagesFetched += 1;
         const batch = children.splice(0, author ? 100 : Math.min(100, limit - tree.children().length));
         const moreUrl = new URL("https://oauth.reddit.com/api/morechildren");
         moreUrl.search = new URLSearchParams({
@@ -529,9 +627,11 @@ async function graphqlComments(net: Net, headers: Record<string, string>, id: st
   const seenCursors = new Set<string>();
   const focused = new Set<string>();
 
+  let pagesFetched = 0;
   for (const parent of tree.authorParents()) {
     const pages = pending.get(parent) ?? [];
-    while (pages.length > 0 && (author || tree.children().length < limit)) {
+    while (pages.length > 0 && pagesFetched < MAX_COMMENT_PAGES && (author || tree.children().length < limit)) {
+      pagesFetched += 1;
       const { after, focus } = pages.shift()!;
       try {
         const response = await net("https://gql-fed.reddit.com/", {
@@ -623,7 +723,7 @@ function redditComment(data: Json, id: string, postId: string, body: string): Po
       const best = object(meta) && object(meta.s) ? meta.s : {};
       const tokens = [`![img](${key})`, `![gif](${key})`, string(best.u), string(best.gif), string(best.mp4)];
       const positions = tokens.flatMap((token) => token && body.includes(token) ? [body.indexOf(token)] : []);
-      return Math.min(...positions);
+      return positions.length > 0 ? Math.min(...positions) : Number.MAX_SAFE_INTEGER;
     };
     return position(left) - position(right);
   });

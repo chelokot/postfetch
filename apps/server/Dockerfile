@@ -5,10 +5,17 @@ FROM docker.io/oven/bun:1.3.14-alpine AS build
 WORKDIR /src
 RUN apk add --no-cache ca-certificates upx
 COPY package.json bun.lock tsconfig.base.json ./
+COPY packages/core/package.json ./packages/core/
+COPY apps/server/package.json ./apps/server/
+COPY apps/cli/package.json ./apps/cli/
+COPY templates/aws-lambda/package.json ./templates/aws-lambda/
+COPY templates/azure-functions/package.json ./templates/azure-functions/
+COPY templates/bun-server/package.json ./templates/bun-server/
+COPY templates/cloudflare-worker/package.json ./templates/cloudflare-worker/
+RUN bun install --frozen-lockfile
 COPY packages ./packages
 COPY apps ./apps
 COPY templates ./templates
-RUN bun install --frozen-lockfile
 RUN bun build --compile --minify --target=bun-linux-x64-musl-baseline apps/server/src/index.ts --outfile /rootfs/server
 RUN upx --best --lzma /rootfs/server
 

@@ -11,8 +11,13 @@ type Subsegment = TimeSpan & { offset: number; size: number };
 const INDEX_PROBE_BYTES = 64 * 1024;
 
 export async function dashStream(read: ByteReader, totalBytes: number): Promise<SegmentedStream> {
+  let head: Uint8Array = new Uint8Array(0);
   for (let length = INDEX_PROBE_BYTES; ; length *= 4) {
-    const head = await read(0, Math.min(length, totalBytes) - 1);
+    const target = Math.min(length, totalBytes);
+    if (target > head.length) {
+      const next = await read(head.length, target - 1);
+      head = head.length === 0 ? next : concat([head, next]);
+    }
     const boxes = parseBoxes(head);
     const moov = findBox(boxes, "moov");
     const sidx = findBox(boxes, "sidx");
@@ -27,7 +32,7 @@ export async function dashStream(read: ByteReader, totalBytes: number): Promise<
         },
       };
     }
-    if (length >= totalBytes) {
+    if (target >= totalBytes) {
       throw new Error("DASH stream has no segment index");
     }
   }

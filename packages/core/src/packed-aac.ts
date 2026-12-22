@@ -7,6 +7,7 @@ type Config = { frequencyIndex: number; sampleRate: number; channels: number };
 type Fragment = { samples: Uint8Array[]; timestamp: number };
 const sampleRates = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 const encoder = new TextEncoder();
+const TIMESTAMP_OWNER = encoder.encode("com.apple.streaming.transportStreamTimestamp\0");
 
 export function packedAacToMp4(segments: Uint8Array[]): Uint8Array | null {
   const first = segments[0];
@@ -55,7 +56,11 @@ export function packedAacToMp4(segments: Uint8Array[]): Uint8Array | null {
     fragments.push({ samples, timestamp: start });
     nextTimestamp = start + samples.length * 1024;
   }
-  return concat([initSegment(config!), ...fragments.flatMap((fragment, index) => mediaFragment(fragment, index + 1))]);
+  const parts: Uint8Array[] = [initSegment(config!)];
+  for (let index = 0; index < fragments.length; index += 1) {
+    appendMediaFragment(parts, fragments[index], index + 1);
+  }
+  return concat(parts);
 }
 
 function id3(bytes: Uint8Array, offset: number): boolean {
@@ -82,20 +87,27 @@ function readId3(bytes: Uint8Array, offset: number): { end: number; timestamp?: 
   if (end > bytes.length) {
     throw new Error("Truncated packed AAC ID3 tag");
   }
-  const owner = encoder.encode("com.apple.streaming.transportStreamTimestamp\0");
   let timestamp: number | undefined;
+  let view: DataView | undefined;
   for (let cursor = offset + 10; cursor + 10 <= end && bytes[cursor] !== 0;) {
     const size = version === 4 ? synchsafe(bytes, cursor + 4) : readU32(bytes, cursor + 4);
     const body = cursor + 10;
     if (body + size > end) {
       throw new Error("Truncated packed AAC ID3 frame");
     }
-    if (String.fromCharCode(...bytes.subarray(cursor, cursor + 4)) === "PRIV" &&
-      size === owner.length + 8 && owner.every((byte, index) => bytes[body + index] === byte)) {
+    if (
+      bytes[cursor] === 0x50 &&
+      bytes[cursor + 1] === 0x52 &&
+      bytes[cursor + 2] === 0x49 &&
+      bytes[cursor + 3] === 0x56 &&
+      size === TIMESTAMP_OWNER.length + 8 &&
+      TIMESTAMP_OWNER.every((byte, index) => bytes[body + index] === byte)
+    ) {
       if (bytes[cursor + 8] !== 0 || bytes[cursor + 9] !== 0) {
         throw new Error("Unsupported packed AAC timestamp encoding");
       }
-      timestamp = Number(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(body + owner.length) & 0x1ffffffffn);
+      view ??= new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      timestamp = Number(view.getBigUint64(body + TIMESTAMP_OWNER.length) & 0x1ffffffffn);
     }
     cursor = body + size;
   }
@@ -174,14 +186,33 @@ function sampleEntry(config: Config): Uint8Array {
   return buildBox("mp4a", concat([entry, fullBox("esds", 0, 0, esds)]));
 }
 
-function mediaFragment(fragment: Fragment, sequence: number): Uint8Array[] {
+function appendMediaFragment(parts: Uint8Array[], fragment: Fragment, sequence: number): void {
   const timestamp = new Uint8Array(8);
   new DataView(timestamp.buffer).setBigUint64(0, BigInt(fragment.timestamp));
-  const trun = fullBox("trun", 0, 0x201, concat([u32(fragment.samples.length, 0), u32(...fragment.samples.map((sample) => sample.length))]));
+  const sampleCount = fragment.samples.length;
+  const trunPayload = new Uint8Array(8 + sampleCount * 4);
+  writeU32(trunPayload, 0, sampleCount);
+  writeU32(trunPayload, 4, 0);
+  let mdatPayloadSize = 0;
+  for (let index = 0; index < sampleCount; index += 1) {
+    const length = fragment.samples[index].length;
+    writeU32(trunPayload, 8 + index * 4, length);
+    mdatPayloadSize += length;
+  }
+  const trun = fullBox("trun", 0, 0x201, trunPayload);
   const moof = buildBox("moof", concat([
     fullBox("mfhd", 0, 0, u32(sequence)),
     buildBox("traf", concat([fullBox("tfhd", 0, 0x020000, u32(1)), fullBox("tfdt", 1, 0, timestamp), trun])),
   ]));
   writeU32(moof, moof.length - trun.length + 16, moof.length + 8);
-  return [moof, buildBox("mdat", concat(fragment.samples))];
+  const mdatHeader = new Uint8Array(8);
+  writeU32(mdatHeader, 0, 8 + mdatPayloadSize);
+  mdatHeader[4] = 0x6d;
+  mdatHeader[5] = 0x64;
+  mdatHeader[6] = 0x61;
+  mdatHeader[7] = 0x74;
+  parts.push(moof, mdatHeader);
+  for (const sample of fragment.samples) {
+    parts.push(sample);
+  }
 }

@@ -1,5 +1,23 @@
 /** A platform that {@link postfetch} can resolve. */
-export type Platform = "facebook" | "instagram" | "linkedin" | "pinterest" | "reddit" | "soundcloud" | "spotify" | "threads" | "tiktok" | "twitter" | "youtube";
+export type Platform =
+  | "bluesky"
+  | "coub"
+  | "facebook"
+  | "imgur"
+  | "instagram"
+  | "linkedin"
+  | "pinterest"
+  | "reddit"
+  | "redgifs"
+  | "soundcloud"
+  | "spotify"
+  | "streamable"
+  | "threads"
+  | "tiktok"
+  | "twitch"
+  | "twitter"
+  | "vimeo"
+  | "youtube";
 
 /** The kind of a {@link MediaItem}. */
 export type MediaKind = "audio" | "image" | "video";
@@ -143,6 +161,36 @@ export type TiktokExtra = {
   durationSeconds?: number;
 };
 
+/** A Community Note attached to an X post. */
+export type TwitterCommunityNote = {
+  /** Reader-added context text. */
+  text: string;
+  /** Source URLs referenced by the note, when exposed. */
+  urls?: string[];
+};
+
+/** A single choice in an X poll. */
+export type TwitterPollChoice = {
+  /** Option text. */
+  label: string;
+  /** Votes cast for this option. */
+  count: number;
+  /** Share of votes from 0 to 100. */
+  percentage: number;
+};
+
+/** A poll attached to an X post. */
+export type TwitterPoll = {
+  /** Poll choices in order. */
+  choices: TwitterPollChoice[];
+  /** Total votes cast across all choices. */
+  totalVotes: number;
+  /** Whether voting has ended. */
+  ended: boolean;
+  /** ISO 8601 end timestamp, when exposed. */
+  endsAt?: string;
+};
+
 /** X (Twitter)-specific metadata. */
 export type TwitterExtra = {
   /** Parent status id when this post is a reply, even if the parent metadata is unavailable. */
@@ -157,6 +205,10 @@ export type TwitterExtra = {
   quotedTweet?: TwitterQuotedTweet;
   /** The parent this post replies to, when included by X. Media is not collected. */
   parentTweet?: TwitterQuotedTweet;
+  /** Reader-added Community Note attached to the post, when exposed. */
+  communityNote?: TwitterCommunityNote;
+  /** Poll attached to the post, when exposed. */
+  poll?: TwitterPoll;
 };
 
 /** A quoted X post and its normalized metadata. */
@@ -239,6 +291,68 @@ export type ThreadsQuotedPost = {
   metadata: PostMetadata & { extra?: ThreadsExtra };
 };
 
+/** A quoted Bluesky post and its normalized metadata. */
+export type BlueskyQuotedPost = {
+  /** Record key (rkey) of the quoted post. */
+  id: string;
+  /** Metadata belonging to the quoted post. */
+  metadata: PostMetadata & { extra?: BlueskyExtra };
+};
+
+/** Bluesky-specific metadata. */
+export type BlueskyExtra = {
+  /** Parent post record key when this post is a reply. */
+  replyToId?: string;
+  /** Number of quote posts referencing this post, when reported. */
+  quoteCount?: number;
+  /** Quoted Bluesky post embedded inside this post, when present. */
+  quotedPost?: BlueskyQuotedPost;
+};
+
+/** Twitch Clip-specific metadata. */
+export type TwitchExtra = {
+  /** Broadcaster channel login name. */
+  broadcaster?: string;
+  /** Game or category name, when exposed. */
+  game?: string;
+  /** Clip duration in seconds. */
+  durationSeconds?: number;
+};
+
+/** Coub-specific metadata. */
+export type CoubExtra = {
+  /** Loop duration in seconds. */
+  durationSeconds?: number;
+  /** Channel permalink. */
+  channel?: string;
+};
+
+/** Vimeo-specific metadata. */
+export type VimeoExtra = {
+  /** Video duration in seconds. */
+  durationSeconds?: number;
+};
+
+/** Streamable-specific metadata. */
+export type StreamableExtra = {
+  /** Video duration in seconds. */
+  durationSeconds?: number;
+};
+
+/** RedGifs-specific metadata. */
+export type RedgifsExtra = {
+  /** Video duration in seconds. */
+  durationSeconds?: number;
+  /** Content tags, when present. */
+  tags?: string[];
+};
+
+/** Imgur-specific metadata. */
+export type ImgurExtra = {
+  /** Whether the resolved URL is an album/gallery. */
+  isAlbum?: boolean;
+};
+
 /** A reply with its own metadata and downloadable media, separate from the main post. */
 export type PostComment = {
   /** Reply post id. */
@@ -253,16 +367,23 @@ export type PostComment = {
 
 /** The result of resolving a post: its platform, id, media items and metadata. */
 export type PostfetchResult =
+  | PlatformResult<"bluesky", BlueskyExtra>
+  | PlatformResult<"coub", CoubExtra>
   | PlatformResult<"facebook", never>
+  | PlatformResult<"imgur", ImgurExtra>
   | PlatformResult<"instagram", InstagramExtra>
   | PlatformResult<"linkedin", never>
   | PlatformResult<"pinterest", PinterestExtra>
   | PlatformResult<"reddit", RedditExtra>
+  | PlatformResult<"redgifs", RedgifsExtra>
   | PlatformResult<"soundcloud", SoundcloudExtra>
   | PlatformResult<"spotify", SpotifyExtra>
+  | PlatformResult<"streamable", StreamableExtra>
   | PlatformResult<"threads", ThreadsExtra>
   | PlatformResult<"tiktok", TiktokExtra>
+  | PlatformResult<"twitch", TwitchExtra>
   | PlatformResult<"twitter", TwitterExtra>
+  | PlatformResult<"vimeo", VimeoExtra>
   | PlatformResult<"youtube", YoutubeExtra>;
 
 /** One platform's variant of a {@link PostfetchResult}, carrying that platform's `extra` metadata shape. */
@@ -287,6 +408,7 @@ export type PlatformResult<P extends Platform, Extra> = {
 export type Net = (url: string, init?: RequestInit, attempts?: number) => Promise<Response>;
 
 export type ResolveContext = {
+  fetch: typeof fetch;
   net: Net;
   preferredWidth: number;
   languages?: string[];
@@ -295,6 +417,8 @@ export type ResolveContext = {
   tryMaxBytes?: number;
   /** Requested time window, for resolvers whose streams are fragment-addressable. */
   clip?: MediaClip;
+  /** Optional signal to cancel in-flight resolution requests. */
+  signal?: AbortSignal;
   url: string;
 };
 
@@ -336,26 +460,61 @@ export class PostfetchError extends Error {
 
 export type Json = Record<string, unknown>;
 
-export function createNet(baseFetch: typeof fetch = globalThis.fetch): Net {
+const MAX_RETRY_DELAY_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 30_000;
+const BODY_TIMEOUT_MS = 120_000;
+
+function combineSignals(primary?: AbortSignal | null, secondary?: AbortSignal | null): { signal: AbortSignal; cleanup: () => void } {
+  if (!primary) return { signal: secondary!, cleanup: () => {} };
+  if (!secondary) return { signal: primary, cleanup: () => {} };
+  if (typeof AbortSignal.any === "function") {
+    return { signal: AbortSignal.any([primary, secondary]), cleanup: () => {} };
+  }
+  const merged = new AbortController();
+  const abort = () => merged.abort();
+  if (primary.aborted || secondary.aborted) {
+    merged.abort();
+    return { signal: merged.signal, cleanup: () => {} };
+  }
+  primary.addEventListener("abort", abort, { once: true });
+  secondary.addEventListener("abort", abort, { once: true });
+  return {
+    signal: merged.signal,
+    cleanup: () => {
+      primary.removeEventListener("abort", abort);
+      secondary.removeEventListener("abort", abort);
+    },
+  };
+}
+
+export function createNet(baseFetch: typeof fetch = globalThis.fetch, defaultSignal?: AbortSignal): Net {
   return async function net(url, init = {}, attempts = 3): Promise<Response> {
+    const callerSignal = init.signal ?? defaultSignal;
     let lastError: unknown;
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      if (callerSignal?.aborted) {
+        throw callerSignal.reason instanceof Error ? callerSignal.reason : new DOMException("Aborted", "AbortError");
+      }
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 30_000);
+      const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      const { signal, cleanup } = combineSignals(callerSignal, controller.signal);
       try {
-        const response = await baseFetch(url, { ...init, signal: controller.signal });
+        const response = await baseFetch(url, { ...init, signal });
         if (!retryable(response.status) || attempt === attempts) {
           return response;
         }
-        await sleep(retryDelay(response, attempt));
+        const delay = retryDelay(response, attempt);
+        await response.body?.cancel().catch(() => {});
+        await sleep(delay, callerSignal);
       } catch (error) {
         lastError = error;
-        if (attempt === attempts) {
+        if (attempt === attempts || callerSignal?.aborted) {
           break;
         }
-        await sleep(500 * 2 ** (attempt - 1));
+        await sleep(jitter(500 * 2 ** (attempt - 1)), callerSignal);
       } finally {
         clearTimeout(timeout);
+        cleanup();
       }
     }
     throw lastError instanceof Error ? lastError : new Error("request failed");
@@ -369,16 +528,25 @@ export async function readBody<T>(
   init: RequestInit,
   read: (response: Response) => Promise<T>,
 ): Promise<T> {
+  const callerSignal = init.signal;
   for (let attempt = 1; ; attempt += 1) {
-    const response = await net(url, init);
-    // Let callers report HTTP/empty-body failures without restarting request retries.
-    if (!response.ok || !response.body) return read(response);
+    const bodyController = new AbortController();
+    const bodyTimeout = setTimeout(() => bodyController.abort(), BODY_TIMEOUT_MS);
+    const { signal, cleanup } = combineSignals(callerSignal, bodyController.signal);
     try {
-      return await read(response);
-    } catch (error) {
-      if (attempt === 3) throw error;
-      await response.body?.cancel().catch(() => {});
-      await sleep(500 * 2 ** (attempt - 1));
+      const response = await net(url, { ...init, signal });
+      // Let callers report HTTP/empty-body failures without restarting request retries.
+      if (!response.ok || !response.body) return await read(response);
+      try {
+        return await read(response);
+      } catch (error) {
+        if (attempt === 3 || callerSignal?.aborted) throw error;
+        await response.body?.cancel().catch(() => {});
+        await sleep(jitter(500 * 2 ** (attempt - 1)), callerSignal);
+      }
+    } finally {
+      clearTimeout(bodyTimeout);
+      cleanup();
     }
   }
 }
@@ -434,6 +602,245 @@ export function filename(value: string): string {
   return value.replace(/[^A-Za-z0-9_.-]+/g, "_");
 }
 
+export function hostMatches(host: string, domain: string): boolean {
+  const normalized = host.toLowerCase();
+  return normalized === domain || normalized.endsWith(`.${domain}`);
+}
+
+export function isHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  amp: "&",
+  apos: "'",
+  gt: ">",
+  lt: "<",
+  nbsp: " ",
+  quot: '"',
+};
+
+export function decodeHtml(input: string): string {
+  return input.replace(/&(#x[\da-f]+|#\d+|amp|apos|gt|lt|nbsp|quot);/gi, (entity, code: string) => {
+    if (code[0] !== "#") {
+      return HTML_NAMED_ENTITIES[code.toLowerCase()] ?? entity;
+    }
+    const value = code[1]?.toLowerCase() === "x"
+      ? Number.parseInt(code.slice(2), 16)
+      : Number.parseInt(code.slice(1), 10);
+    return Number.isSafeInteger(value) && value <= 0x10ffff ? String.fromCodePoint(value) : entity;
+  });
+}
+
+export function reasonStatus(reason: PostfetchReason): number {
+  switch (reason) {
+    case "ageRestricted":
+      return 451;
+    case "private":
+      return 403;
+    case "loginRequired":
+      return 401;
+    case "rateLimited":
+      return 429;
+    default:
+      return 404;
+  }
+}
+
+export function cookieHeader(headers: Headers): string | null {
+  const getter = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  const raw = typeof getter === "function"
+    ? getter.call(headers)
+    : headers.get("set-cookie")?.split(/,(?=[^;]+?=)/) ?? [];
+  const cookies = raw
+    .map((part) => part.split(";", 1)[0]?.trim())
+    .filter((part): part is string => Boolean(part));
+  return cookies.length > 0 ? cookies.join("; ") : null;
+}
+
+export function imageFormatFromUrl(rawUrl: string): { extension: string; mime: string } {
+  try {
+    const pathname = new URL(rawUrl).pathname;
+    const matched = pathname.match(/\.(jpe?g|png|webp|gif)$/i)?.[1]?.toLowerCase();
+    if (matched === "png") return { extension: "png", mime: "image/png" };
+    if (matched === "webp") return { extension: "webp", mime: "image/webp" };
+    if (matched === "gif") return { extension: "gif", mime: "image/gif" };
+  } catch {
+    // Fall back to JPEG when URL cannot be parsed.
+  }
+  return { extension: "jpg", mime: "image/jpeg" };
+}
+
+export function orderedVersions(value: unknown, preferredWidth: number): Array<{ url: string; width: number | null }> {
+  const versions = Array.isArray(value) ? value.filter(object) : [];
+  const entries: Array<{ url: string; width: number | null; order: number }> = [];
+  const seen = new Set<string>();
+  for (const candidate of versions) {
+    const url = string(candidate.url);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    entries.push({ url, width: number(candidate.width), order: entries.length });
+  }
+  if (entries.length <= 1) return entries;
+  const best = entries.reduce((current, candidate) => {
+    if (candidate.width === null) return current;
+    if (current.width === null) return candidate;
+    return Math.abs(candidate.width - preferredWidth) < Math.abs(current.width - preferredWidth) ? candidate : current;
+  });
+  const rest = entries
+    .filter((entry) => entry.url !== best.url)
+    .sort((left, right) => {
+      if (left.width === null && right.width === null) return left.order - right.order;
+      if (left.width === null) return 1;
+      if (right.width === null) return -1;
+      return right.width - left.width || left.order - right.order;
+    });
+  return [best, ...rest];
+}
+
+export function selectVersion(value: unknown, preferredWidth: number): string | null {
+  return orderedVersions(value, preferredWidth)[0]?.url ?? null;
+}
+
+export async function contentLength(net: Net, url: string, headers: HeadersInit): Promise<number | null> {
+  try {
+    const response = await net(url, { headers, method: "HEAD" }, 1);
+    await response.body?.cancel().catch(() => {});
+    const raw = response.ok ? response.headers.get("content-length") : null;
+    if (!raw || !/^\d+$/.test(raw)) {
+      return null;
+    }
+    const bytes = Number(raw);
+    return Number.isSafeInteger(bytes) ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+export type SizedCandidate = {
+  item: MediaItem;
+  quality: number;
+};
+
+/**
+ * Pick the highest-quality candidate per media group whose combined size fits
+ * under `maxBytes` using Pareto-frontier pruning (avoids exponential blowup).
+ * Never re-resolves the post page; probes only the already-discovered URLs.
+ */
+export async function selectSizedGroups(
+  net: Net,
+  groups: SizedCandidate[][],
+  maxBytes: number,
+  options: { fallbackSmallestWhenOver?: boolean } = {},
+): Promise<MediaItem[]> {
+  if (groups.length === 0) return [];
+  const fallbackSmallest = options.fallbackSmallestWhenOver === true;
+  if (!fallbackSmallest && groups.every((group) => group.length <= 1)) {
+    return groups.map((group) => group[0].item);
+  }
+
+  const cache = new Map<string, Promise<number | null>>();
+  const probeUrl = (url: string, headers: HeadersInit): Promise<number | null> => {
+    const existing = cache.get(url);
+    if (existing) return existing;
+    const pending = contentLength(net, url, headers);
+    cache.set(url, pending);
+    return pending;
+  };
+  const probeItem = async (item: MediaItem): Promise<number | null> => {
+    if (item.hls) return null;
+    const [video, audio] = await Promise.all([
+      probeUrl(item.url, item.headers),
+      item.audio ? probeUrl(item.audio.url, item.audio.headers) : Promise.resolve(0),
+    ]);
+    return video === null || audio === null ? null : video + audio;
+  };
+
+  const primary = groups.map((group) => group[0]);
+  const primarySizes = await Promise.all(primary.map((candidate) => probeItem(candidate.item)));
+  const primaryTotal = primarySizes.some((size) => size === null)
+    ? null
+    : primarySizes.reduce<number>((sum, size) => sum + (size ?? 0), 0);
+
+  if (primaryTotal !== null && primaryTotal <= maxBytes) {
+    return primary.map(({ item }) => item);
+  }
+  if (!fallbackSmallest && primaryTotal === null) {
+    return primary.map(({ item }) => item);
+  }
+
+  const sized = await Promise.all(
+    groups.map((group) =>
+      Promise.all(group.map(async (candidate) => ({ ...candidate, bytes: await probeItem(candidate.item) }))),
+    ),
+  );
+
+  const fitting = paretoBestFitting(sized, maxBytes);
+  if (fitting) {
+    return fitting.map(({ item }) => item);
+  }
+  if (fallbackSmallest) {
+    return groups.map((group) => group.at(-1)!.item);
+  }
+  // When nothing fits the cap, return the smallest known combination if it is
+  // strictly smaller than the primary rendition; otherwise keep the primary.
+  const smallest = sized.map((group) => {
+    const known = group.filter((candidate): candidate is typeof candidate & { bytes: number } => candidate.bytes !== null);
+    if (known.length === 0) return null;
+    return known.reduce((best, candidate) => (candidate.bytes < best.bytes ? candidate : best));
+  });
+  if (smallest.every((entry) => entry !== null)) {
+    const smallestTotal = smallest.reduce((sum, entry) => sum + entry!.bytes, 0);
+    if (primaryTotal !== null && smallestTotal < primaryTotal) {
+      return smallest.map((entry) => entry!.item);
+    }
+  }
+  return primary.map(({ item }) => item);
+}
+
+function paretoBestFitting(
+  groups: Array<Array<SizedCandidate & { bytes: number | null }>>,
+  maxBytes: number,
+): SizedCandidate[] | null {
+  let frontier: Array<{ bytes: number; candidates: SizedCandidate[]; quality: number }> = [
+    { bytes: 0, candidates: [], quality: 0 },
+  ];
+  for (const group of groups) {
+    const next: typeof frontier = [];
+    for (const state of frontier) {
+      for (const candidate of group) {
+        if (candidate.bytes === null || state.bytes + candidate.bytes > maxBytes) {
+          continue;
+        }
+        next.push({
+          bytes: state.bytes + candidate.bytes,
+          candidates: [...state.candidates, candidate],
+          quality: state.quality + candidate.quality,
+        });
+      }
+    }
+    if (next.length === 0) {
+      return null;
+    }
+    next.sort((left, right) => left.bytes - right.bytes || right.quality - left.quality);
+    const pruned: typeof frontier = [];
+    let bestQuality = -Infinity;
+    for (const state of next) {
+      if (state.quality > bestQuality) {
+        bestQuality = state.quality;
+        pruned.push(state);
+      }
+    }
+    frontier = pruned;
+  }
+  return frontier[frontier.length - 1].candidates;
+}
+
 function retryable(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
 }
@@ -443,16 +850,36 @@ function retryDelay(response: Response, attempt: number): number {
   if (retryAfter) {
     const seconds = Number(retryAfter);
     if (Number.isFinite(seconds) && seconds >= 0) {
-      return seconds * 1000;
+      return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS);
     }
     const time = Date.parse(retryAfter);
     if (!Number.isNaN(time) && time > Date.now()) {
-      return time - Date.now();
+      return Math.min(time - Date.now(), MAX_RETRY_DELAY_MS);
     }
   }
-  return Math.min(500 * 2 ** (attempt - 1), 10_000);
+  return Math.min(jitter(500 * 2 ** (attempt - 1)), MAX_RETRY_DELAY_MS);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function jitter(ms: number): number {
+  return Math.round(ms * (0.75 + Math.random() * 0.5));
+}
+
+function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  if (signal.aborted) {
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }

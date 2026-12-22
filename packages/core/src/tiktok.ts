@@ -1,13 +1,17 @@
 import {
   asUrl,
   bool,
+  cookieHeader,
   count,
   filename,
+  hostMatches,
+  isHttpUrl,
   isoFromEpochSeconds,
   number,
   object,
   PostfetchError,
   string,
+  type PostComment,
   type PostMetadata,
   type TiktokExtra,
   type ResolveContext,
@@ -62,7 +66,8 @@ export async function resolveTiktok(input: ResolveContext): Promise<PostfetchRes
     }
     throw new Error("TikTok media not found");
   }
-  return { archiveFilename: filename(`tiktok_${user}_${id}.zip`), comments: [], id, items, metadata: tiktokMetadata(page.item), platform: "tiktok" };
+  const comments = await tiktokComments(input.net, id, user, headers, input.comments);
+  return { archiveFilename: filename(`tiktok_${user}_${id}.zip`), comments, id, items, metadata: tiktokMetadata(page.item), platform: "tiktok" };
 }
 
 async function videoPage(
@@ -136,7 +141,7 @@ async function fetchVideoPage(
 ): Promise<{ item: Json; cookie: string | null }> {
   const page = await net(`https://www.tiktok.com/@i/video/${id}`, {
     headers,
-  });
+  }, 1);
   return { cookie: cookieHeader(page.headers), item: itemStruct(await page.text()) };
 }
 
@@ -155,19 +160,30 @@ export function isShortlinkHost(hostname: string): boolean {
   return hostname === "vm.tiktok.com" || hostname === "vt.tiktok.com";
 }
 
+function isShortlinkUrl(url: URL): boolean {
+  return isShortlinkHost(url.hostname) || /^\/t\/[A-Za-z0-9_-]+\/?$/.test(url.pathname);
+}
+
 async function followShortlink(net: Net, userAgent: string, input: string): Promise<string> {
   const url = asUrl(input);
-  if (!isShortlinkHost(url.hostname)) {
+  if (!isShortlinkUrl(url)) {
     return input;
   }
   const response = await net(input, { headers: { "user-agent": userAgent }, redirect: "manual" }, 1);
   const location = response.headers.get("location");
   if (location) {
-    return new URL(location, input).href;
+    await response.body?.cancel().catch(() => {});
+    const resolved = new URL(location, input);
+    if (!hostMatches(resolved.hostname, "tiktok.com")) {
+      throw new PostfetchError(400, "TikTok shortlink redirected off TikTok");
+    }
+    return resolved.href;
   }
   const html = await response.text();
   const href = html.match(/<a href="(https:\/\/[^"]+)"/)?.[1];
-  return href ? new URL(href.split("?")[0]).href : input;
+  if (!href) return input;
+  const resolved = new URL(href.split("?")[0]);
+  return hostMatches(resolved.hostname, "tiktok.com") ? resolved.href : input;
 }
 
 function videoId(input: string): string | null {
@@ -371,16 +387,6 @@ function username(input: string): string | null {
   return asUrl(input).pathname.match(/@([^/]+)/)?.[1] ?? null;
 }
 
-function cookieHeader(headers: Headers): string | null {
-  const getter = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
-  const setCookie = typeof getter === "function" ? getter.call(headers).join(",") : headers.get("set-cookie");
-  const cookies = setCookie
-    ?.split(/,(?=[^;]+?=)/)
-    .map((part) => part.split(";")[0]?.trim())
-    .filter((part): part is string => Boolean(part));
-  return cookies && cookies.length > 0 ? cookies.join("; ") : null;
-}
-
 const tiktokMobileUserAgent =
   "com.zhiliaoapp.musically/2023009040 (Linux; U; Android 9; en_US; ASUS_Z01QD; Build/PI;tt-ok/3.12.13.1)";
 
@@ -544,4 +550,80 @@ async function restrictedFallback(
 ): Promise<PostfetchResult | null> {
   return await mobileFeedFallback(net, id, fallbackUser)
     ?? await tikwmFallback(net, url, id, fallbackUser);
+}
+
+async function tiktokComments(
+  net: Net,
+  id: string,
+  postAuthor: string,
+  headers: Record<string, string>,
+  limit: number | undefined,
+): Promise<PostComment[]> {
+  if (!limit || !Number.isSafeInteger(limit) || limit <= 0) return [];
+  const cap = Math.min(limit, 50);
+  const endpoints: Array<{ headers: Record<string, string>; url: string }> = [
+    {
+      headers,
+      url: `https://www.tiktok.com/api/comment/list/?aid=1988&aweme_id=${encodeURIComponent(id)}&count=${cap}&cursor=0`,
+    },
+    {
+      headers: { "user-agent": tiktokMobileUserAgent },
+      url: `https://api22-normal-c-alisg.tiktokv.com/aweme/v1/comment/list/?aweme_id=${encodeURIComponent(id)}&count=${cap}&cursor=0`,
+    },
+  ];
+  for (const endpoint of endpoints) {
+    try {
+      const response = await net(endpoint.url, { headers: endpoint.headers }, 1);
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        continue;
+      }
+      const payload: unknown = await response.json().catch(() => null);
+      const raw = object(payload) && Array.isArray(payload.comments) ? payload.comments.filter(object) : [];
+      if (raw.length === 0) continue;
+      const authorLower = postAuthor.toLowerCase();
+      const byAuthor: PostComment[] = [];
+      const others: PostComment[] = [];
+      const seen = new Set<string>();
+      for (const entry of raw) {
+        const cid = string(entry.cid);
+        const text = string(entry.text);
+        if (!cid || !text || seen.has(cid)) continue;
+        seen.add(cid);
+        const user = object(entry.user) ? entry.user : null;
+        const handle = user ? string(user.unique_id) : null;
+        const avatarThumb = user && object(user.avatar_thumb) ? firstHttpString(user.avatar_thumb.url_list) : null;
+        const rawAvatar = avatarThumb ?? (user ? string(user.avatar_thumb) : null);
+        const avatar = rawAvatar && isHttpUrl(rawAvatar) ? rawAvatar : undefined;
+        const comment: PostComment = {
+          id: cid,
+          url: `https://www.tiktok.com/@${encodeURIComponent(postAuthor)}/video/${encodeURIComponent(id)}`,
+          items: [],
+          metadata: {
+            text,
+            author: user
+              ? {
+                  handle: handle ?? undefined,
+                  name: string(user.nickname) ?? undefined,
+                  ...(avatar ? { avatar } : {}),
+                }
+              : undefined,
+            createdAt: isoFromEpochSeconds(entry.create_time),
+            likeCount: count(entry.digg_count),
+          },
+        };
+        if (handle && handle.toLowerCase() === authorLower) {
+          byAuthor.push(comment);
+        } else {
+          others.push(comment);
+        }
+      }
+      if (byAuthor.length > 0 || others.length > 0) {
+        return [...byAuthor, ...others].slice(0, limit);
+      }
+    } catch {
+      // Optional comments lookup must not fail the video resolve.
+    }
+  }
+  return [];
 }

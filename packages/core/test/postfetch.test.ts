@@ -37,6 +37,19 @@ describe("detect", () => {
     expect(() => detect("https://example.com/x")).toThrow(PostfetchError);
     expect(() => detect("https://lnkd.in.example.com/abc")).toThrow(PostfetchError);
     expect(() => detect("https://notlnkd.in/abc")).toThrow(PostfetchError);
+    // Guard against SSRF spoofed hostnames that merely contain a supported domain as a substring.
+    for (const spoofed of [
+      "https://tiktok.com.evil.test/video/1",
+      "https://notinstagram.com/p/ABC/",
+      "https://facebook.com.127.0.0.1.nip.io/reel/1",
+      "https://pinterest.com.attacker.test/pin/1/",
+      "https://fakesyoutube.com/watch?v=dQw4w9WgXcQ",
+      "https://twitter.com.evil.test/i/status/1",
+      "https://mysoundcloud.com/artist/track",
+      "file:///etc/passwd",
+    ]) {
+      expect(() => detect(spoofed)).toThrow(PostfetchError);
+    }
   });
 });
 
@@ -649,5 +662,73 @@ describe("postfetch", () => {
       hls: true,
       url: "https://cf-media.sndcdn.com/x.128.mp3?Policy=y",
     });
+  });
+
+  test("caches SoundCloud client_id and Reddit OAuth token across calls sharing a fetch implementation", async () => {
+    let scHomeCalls = 0;
+    const scFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === "https://soundcloud.com/") {
+        scHomeCalls += 1;
+        return new Response(`<script crossorigin src="https://a-v2.sndcdn.com/assets/app-9.js"></script>`);
+      }
+      if (url.startsWith("https://a-v2.sndcdn.com/assets/")) return new Response(`var o={client_id:"ABCDEFGHIJKLMNOPQRSTUV"};`);
+      if (url.startsWith("https://api-v2.soundcloud.com/resolve")) {
+        return Response.json({
+          kind: "track", id: 123, title: "Track",
+          media: { transcodings: [{ format: { protocol: "progressive", mime_type: "audio/mpeg" }, url: "https://api-v2.soundcloud.com/media/p" }] },
+        });
+      }
+      if (url.startsWith("https://api-v2.soundcloud.com/media/")) return Response.json({ url: "https://cf-media.sndcdn.com/x.mp3" });
+      return new Response("not found", { status: 404 });
+    }) as typeof globalThis.fetch;
+
+    await postfetch("https://soundcloud.com/artist/track-1", { fetch: scFetch });
+    await postfetch("https://soundcloud.com/artist/track-2", { fetch: scFetch });
+    expect(scHomeCalls).toBe(1);
+
+    let redditAuthCalls = 0;
+    const redditFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("access_token")) {
+        redditAuthCalls += 1;
+        return Response.json({ access_token: "cached-token", expires_in: 3600 });
+      }
+      if (url.includes("oauth.reddit.com/comments/")) {
+        return Response.json([{ data: { children: [{ data: { id: "g1", title: "Post", selftext: "Hello", is_self: true } }] } }]);
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof globalThis.fetch;
+
+    await postfetch("https://www.reddit.com/r/test/comments/g1/one/", { fetch: redditFetch });
+    await postfetch("https://www.reddit.com/r/test/comments/g2/two/", { fetch: redditFetch });
+    expect(redditAuthCalls).toBe(1);
+  });
+
+  test("tryMaxBytes selects a smaller Facebook rendition without re-fetching the embed page", async () => {
+    const share = "https://www.facebook.com/share/r/ABC/";
+    const canonical = "https://www.facebook.com/reel/123456";
+    let embedCalls = 0;
+    const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "HEAD") {
+        const bytes = url.endsWith("fb-hd.mp4") ? 60_000_000 : 20_000_000;
+        return new Response(null, { headers: { "content-length": String(bytes) } });
+      }
+      if (url === share) {
+        const response = new Response("");
+        Object.defineProperty(response, "url", { value: canonical });
+        return response;
+      }
+      if (url.startsWith("https://www.facebook.com/plugins/video.php")) {
+        embedCalls += 1;
+        return new Response('<html>{"hd_src":"https:\\/\\/cdn.test\\/fb-hd.mp4","sd_src":"https:\\/\\/cdn.test\\/fb-sd.mp4"}</html>');
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof globalThis.fetch;
+
+    const result = await postfetch(share, { fetch, tryMaxBytes: 50_000_000 });
+    expect(result.items[0]?.url).toBe("https://cdn.test/fb-sd.mp4");
+    expect(embedCalls).toBe(1);
   });
 });

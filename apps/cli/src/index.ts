@@ -21,7 +21,14 @@ if (!url) {
 
 try {
   const result = await postfetch(url);
-  if (result.items.length === 1) {
+  if (result.items.length === 0) {
+    const text = result.metadata?.text ?? result.metadata?.title ?? "";
+    if (text) {
+      console.info(text);
+    } else {
+      console.error("postfetch: post has no downloadable media");
+    }
+  } else if (result.items.length === 1) {
     const [item] = result.items;
     const path = `${outDir}/${item.filename}`;
     await Bun.write(path, await download(item));

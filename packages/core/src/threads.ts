@@ -3,10 +3,16 @@ import {
   bool,
   count,
   filename,
+  hostMatches,
+  imageFormatFromUrl,
+  isHttpUrl,
   isoFromEpochSeconds,
   number,
   object,
+  orderedVersions,
   PostfetchError,
+  reasonStatus,
+  selectSizedGroups,
   string,
   type Json,
   type MediaItem,
@@ -16,6 +22,7 @@ import {
   type PostfetchResult,
   type PostMetadata,
   type ResolveContext,
+  type SizedCandidate,
   type ThreadsExtra,
 } from "./internal";
 import { browserUserAgent, navigationHeaders } from "./fingerprint";
@@ -43,14 +50,17 @@ export async function resolveThreads(input: ResolveContext): Promise<PostfetchRe
 
     const media = payload.media;
     const gatingReason = gatingFailure(media);
-    const items = threadsPostItems(media, code, input.preferredWidth, new Set([code]));
+    const groups = threadsPostGroups(media, code, input.preferredWidth, new Set([code]));
     const metadata = threadsMetadata(media, new Set([code]));
 
-    if (items.length === 0 && !metadata.text && !metadata.extra?.quotedPost) {
+    if (groups.length === 0 && !metadata.text && !metadata.extra?.quotedPost) {
       const reason = gatingReason ?? (privateUser(media) ? "private" : "notFound");
       throw new PostfetchError(reasonStatus(reason), `Threads post unavailable: ${reason}`, reason);
     }
 
+    const items = input.tryMaxBytes === undefined
+      ? groups.map((group) => group[0].item)
+      : await selectSizedGroups(input.net, groups, input.tryMaxBytes);
     const comments = threadsComments(payload.replies, media, input.comments, input.preferredWidth);
     return {
       archiveFilename: filename(`threads_${code}.zip`),
@@ -100,11 +110,17 @@ export function threadsMetadata(media: Json, seen = new Set<string>()): PostMeta
   }
 
   const rawAvatar = user ? string(user.profile_pic_url) : null;
-  const avatarUrl = rawAvatar ? asUrl(rawAvatar) : null;
-  const avatar =
-    avatarUrl && (avatarUrl.protocol === "https:" || avatarUrl.protocol === "http:")
-      ? avatarUrl.href
-      : undefined;
+  let avatar: string | undefined;
+  if (rawAvatar) {
+    try {
+      const avatarUrl = new URL(rawAvatar);
+      if (avatarUrl.protocol === "https:" || avatarUrl.protocol === "http:") {
+        avatar = avatarUrl.href;
+      }
+    } catch {
+      avatar = undefined;
+    }
+  }
 
   return {
     text: threadsCaption(media),
@@ -125,13 +141,7 @@ export function threadsMetadata(media: Json, seen = new Set<string>()): PostMeta
 }
 
 function isThreadsHost(host: string): boolean {
-  const normalized = host.toLowerCase();
-  return (
-    normalized === "threads.com" ||
-    normalized.endsWith(".threads.com") ||
-    normalized === "threads.net" ||
-    normalized.endsWith(".threads.net")
-  );
+  return hostMatches(host, "threads.com") || hostMatches(host, "threads.net");
 }
 
 function isSharePath(pathname: string): boolean {
@@ -424,87 +434,107 @@ function quotedPostObject(media: Json): Json | null {
   return null;
 }
 
-function threadsPostItems(media: Json, code: string, preferredWidth: number, seen: Set<string>): MediaItem[] {
-  const items = threadsOwnItems(media, code, preferredWidth);
+function threadsPostGroups(media: Json, code: string, preferredWidth: number, seen: Set<string>): SizedCandidate[][] {
+  const groups = threadsOwnGroups(media, code, preferredWidth);
 
   const quoted = quotedPostObject(media);
   const quotedCode = quoted ? string(quoted.code) : null;
   if (quoted && quotedCode && !seen.has(quotedCode)) {
     const nextSeen = new Set(seen);
     nextSeen.add(quotedCode);
-    items.push(...threadsPostItems(quoted, quotedCode, preferredWidth, nextSeen));
+    groups.push(...threadsPostGroups(quoted, quotedCode, preferredWidth, nextSeen));
   }
 
   const preview = threadsLinkPreview(media, code);
   if (preview) {
-    items.push(preview);
+    groups.push([{ item: preview, quality: 0 }]);
   }
 
-  return items;
+  return groups;
+}
+
+function threadsOwnGroups(media: Json, code: string, preferredWidth: number): SizedCandidate[][] {
+  const carousel = Array.isArray(media.carousel_media) ? media.carousel_media.filter(object) : [];
+  if (carousel.length > 0) {
+    return carousel.flatMap((entry, index) => {
+      const candidates = threadsMediaCandidates(entry, code, index + 1, preferredWidth);
+      return candidates.length > 0 ? [candidates] : [];
+    });
+  }
+  const candidates = threadsMediaCandidates(media, code, null, preferredWidth);
+  return candidates.length > 0 ? [candidates] : [];
 }
 
 function threadsOwnItems(media: Json, code: string, preferredWidth: number): MediaItem[] {
-  const carousel = Array.isArray(media.carousel_media) ? media.carousel_media.filter(object) : [];
-  if (carousel.length > 0) {
-    return carousel.flatMap((entry, index) => threadsMediaItem(entry, code, index + 1, preferredWidth));
-  }
-  return threadsMediaItem(media, code, null, preferredWidth);
+  return threadsOwnGroups(media, code, preferredWidth).map((group) => group[0].item);
 }
 
-function threadsMediaItem(media: Json, code: string, index: number | null, preferredWidth: number): MediaItem[] {
+function threadsMediaCandidates(media: Json, code: string, index: number | null, preferredWidth: number): SizedCandidate[] {
   const headers = { "user-agent": browserUserAgent() };
   const suffix = index === null ? "" : `_${index}`;
 
-  const video = selectVersion(media.video_versions, preferredWidth);
-  if (video) {
-    return [{
-      filename: filename(`threads_${code}${suffix}.mp4`),
-      headers,
-      id: code,
-      kind: "video",
-      mime: "video/mp4",
-      platform: "threads",
-      url: video,
-    }];
+  const videos = orderedVersions(media.video_versions, preferredWidth);
+  if (videos.length > 0) {
+    return videos.map((entry, rank) => ({
+      quality: entry.width ?? videos.length - rank,
+      item: {
+        filename: filename(`threads_${code}${suffix}.mp4`),
+        headers,
+        id: code,
+        kind: "video" as const,
+        mime: "video/mp4",
+        platform: "threads" as const,
+        url: entry.url,
+      },
+    }));
   }
 
   const image = selectImage(media);
   if (image) {
-    const { extension, mime } = imageFormat(image);
+    const { extension, mime } = imageFormatFromUrl(image);
     return [{
-      filename: filename(`threads_${code}${suffix}.${extension}`),
-      headers,
-      id: code,
-      kind: "image",
-      mime,
-      platform: "threads",
-      url: image,
+      quality: 0,
+      item: {
+        filename: filename(`threads_${code}${suffix}.${extension}`),
+        headers,
+        id: code,
+        kind: "image",
+        mime,
+        platform: "threads",
+        url: image,
+      },
     }];
   }
 
   const audio = selectAudio(media);
   if (audio) {
     return [{
-      filename: filename(`threads_${code}${suffix}.m4a`),
-      headers,
-      id: code,
-      kind: "audio",
-      mime: "audio/mp4",
-      platform: "threads",
-      url: audio,
+      quality: 0,
+      item: {
+        filename: filename(`threads_${code}${suffix}.m4a`),
+        headers,
+        id: code,
+        kind: "audio",
+        mime: "audio/mp4",
+        platform: "threads",
+        url: audio,
+      },
     }];
   }
 
   const giphy = selectGiphy(media);
   if (giphy) {
     return [{
-      filename: filename(`threads_${code}${suffix}.${giphy.extension}`),
-      headers,
-      id: code,
-      kind: giphy.kind,
-      mime: giphy.mime,
-      platform: "threads",
-      url: giphy.url,
+      quality: 0,
+      item: {
+        filename: filename(`threads_${code}${suffix}.${giphy.extension}`),
+        headers,
+        id: code,
+        kind: giphy.kind,
+        mime: giphy.mime,
+        platform: "threads",
+        url: giphy.url,
+      },
     }];
   }
 
@@ -523,7 +553,7 @@ function threadsLinkPreview(media: Json, code: string): MediaItem | null {
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       return null;
     }
-    const { extension, mime } = imageFormat(parsed.href);
+    const { extension, mime } = imageFormatFromUrl(parsed.href);
     return {
       filename: filename(`threads_${code}_preview.${extension}`),
       headers: { "user-agent": browserUserAgent() },
@@ -537,24 +567,6 @@ function threadsLinkPreview(media: Json, code: string): MediaItem | null {
   } catch {
     return null;
   }
-}
-
-function selectVersion(value: unknown, preferredWidth: number): string | null {
-  const versions = Array.isArray(value) ? value.filter(object) : [];
-  const best = versions.reduce<Json | null>((current, candidate) => {
-    const url = string(candidate.url);
-    if (!url) return current;
-    const width = number(candidate.width);
-    const currentWidth = current ? number(current.width) : null;
-    if (width === null) {
-      return current ?? candidate;
-    }
-    if (currentWidth === null) {
-      return candidate;
-    }
-    return Math.abs(width - preferredWidth) < Math.abs(currentWidth - preferredWidth) ? candidate : current;
-  }, null);
-  return best ? string(best.url) : null;
 }
 
 function selectImage(media: Json): string | null {
@@ -595,23 +607,10 @@ function selectGiphy(media: Json): { extension: string; kind: "image" | "video";
   }
   const webp = string(variant.webp) ?? string(variant.url);
   if (webp && /^https?:\/\//i.test(webp)) {
-    const { extension, mime } = imageFormat(webp);
+    const { extension, mime } = imageFormatFromUrl(webp);
     return { extension, kind: "image", mime, url: webp };
   }
   return null;
-}
-
-function imageFormat(rawUrl: string): { extension: string; mime: string } {
-  try {
-    const pathname = new URL(rawUrl).pathname;
-    const matched = pathname.match(/\.(jpe?g|png|webp|gif)$/i)?.[1]?.toLowerCase();
-    if (matched === "png") return { extension: "png", mime: "image/png" };
-    if (matched === "webp") return { extension: "webp", mime: "image/webp" };
-    if (matched === "gif") return { extension: "gif", mime: "image/gif" };
-  } catch {
-    // Fall back to JPEG when URL cannot be parsed.
-  }
-  return { extension: "jpg", mime: "image/jpeg" };
 }
 
 function threadsComments(
@@ -709,30 +708,6 @@ function gatingFailure(media: Json): PostfetchReason | undefined {
 function privateUser(media: Json): boolean {
   const user = object(media.user) ? media.user : null;
   return Boolean(user && (user.text_post_app_is_private === true || user.is_private === true));
-}
-
-function reasonStatus(reason: PostfetchReason): number {
-  switch (reason) {
-    case "ageRestricted":
-      return 451;
-    case "private":
-      return 403;
-    case "loginRequired":
-      return 401;
-    case "rateLimited":
-      return 429;
-    default:
-      return 404;
-  }
-}
-
-function isHttpUrl(value: string): boolean {
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
-  } catch {
-    return false;
-  }
 }
 
 function mapFallbackMedia(entries: unknown[], code: string): MediaItem[] {

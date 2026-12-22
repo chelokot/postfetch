@@ -3,26 +3,30 @@ import {
   bool,
   count,
   filename,
+  isHttpUrl,
   isoFromDateString,
   number,
   object,
+  selectSizedGroups,
   string,
   type PostMetadata,
+  type TwitterCommunityNote,
   type TwitterExtra,
+  type TwitterPoll,
+  type TwitterPollChoice,
   type PostComment,
   type ResolveContext,
   type Json,
   type Net,
   type PostfetchResult,
   type MediaItem,
+  type SizedCandidate,
 } from "./internal";
 import { browserUserAgent } from "./fingerprint";
 import { ReplyTree } from "./reply-tree";
 
-type TwitterCandidate = {
-  bitrate: number;
-  item: MediaItem;
-};
+const MAX_CONVERSATION_PAGES = 20;
+const CONVERSATION_SUBTREE_CONCURRENCY = 4;
 
 export async function resolveTwitter(input: ResolveContext): Promise<PostfetchResult> {
   const id = tweetId(input.url);
@@ -43,10 +47,8 @@ export async function resolveTwitter(input: ResolveContext): Promise<PostfetchRe
     }
     tweet = recovered;
   }
-  await expandTwitterText(input.net, tweet, id);
-  await Promise.all(twitterTweets(tweet, id, true).map(({ id, tweet }) => translateTwitterText(input, tweet, id)));
   const posts = twitterTweets(tweet, id);
-  const groups = posts.flatMap(({ id: postId, tweet: post }) => {
+  const groups: SizedCandidate[][] = posts.flatMap(({ id: postId, tweet: post }) => {
     const media = Array.isArray(post.mediaDetails) ? post.mediaDetails.filter(object) : [];
     return media.flatMap((entry, index) => {
       const candidates = twitterCandidates(entry, postId, index + 1);
@@ -57,13 +59,19 @@ export async function resolveTwitter(input: ResolveContext): Promise<PostfetchRe
   // the quote chain. Download order then matches the displayed post order.
   for (const { id: postId, tweet: post } of posts.toReversed()) {
     const card = twitterCardImage(post, postId);
-    if (card) groups.push([{ bitrate: 0, item: card }]);
+    if (card) groups.push([{ quality: 0, item: card }]);
   }
-  const items = input.tryMaxBytes === undefined ? groups.map((group) => group[0].item) : await sizeLimitedItems(input, groups);
+  const [items, comments] = await Promise.all([
+    input.tryMaxBytes === undefined
+      ? Promise.resolve(groups.map((group) => group[0].item))
+      : selectSizedGroups(input.net, groups, input.tryMaxBytes, { fallbackSmallestWhenOver: true }),
+    twitterComments(input, id, tweet),
+    enrichTwitterTexts(input, tweet, id),
+  ]);
   // A text-only tweet is a valid result with metadata and no media. Syndication
   // has already failed or returned a tombstone when the tweet is unavailable,
   // so an empty item list here does not mean the lookup failed.
-  return { archiveFilename: filename(`twitter_${id}.zip`), comments: await twitterComments(input, id, tweet), id, items, metadata: twitterMetadata(tweet), platform: "twitter" };
+  return { archiveFilename: filename(`twitter_${id}.zip`), comments, id, items, metadata: twitterMetadata(tweet), platform: "twitter" };
 }
 
 function twitterVerified(user: Json): boolean | undefined {
@@ -103,6 +111,10 @@ export function twitterMetadata(tweet: Json): PostMetadata & { extra?: TwitterEx
   if (parent && parentId) {
     extra.parentTweet = { id: parentId, metadata: twitterMetadata(parent) };
   }
+  const communityNote = parseCommunityNote(tweet);
+  if (communityNote) extra.communityNote = communityNote;
+  const poll = parsePoll(tweet);
+  if (poll) extra.poll = poll;
   return {
     text: cleanTwitterText(translated ?? twitterText(tweet), tweet) ?? undefined,
     author: user
@@ -161,7 +173,78 @@ function needsFullText(tweet: Json): boolean {
   return object(tweet.note_tweet) || bool(tweet.truncated) === true || (string(tweet.text)?.length ?? 0) >= 270;
 }
 
-async function translateTwitterText(input: ResolveContext, tweet: Json, id: string): Promise<void> {
+async function enrichTwitterTexts(input: ResolveContext, tweet: Json, rootId: string): Promise<void> {
+  const allPosts = twitterTweets(tweet, rootId, true);
+  const postMap = new Map(allPosts.map(({ id, tweet: post }) => [id, post]));
+  const languages = input.languages;
+
+  const isAllowedLang = (lang: string): boolean =>
+    Boolean(languages?.some((language) => lang === language || lang.startsWith(`${language}-`)));
+
+  const needsTranslate = (post: Json): boolean => {
+    if (!languages?.length || !twitterText(post)) return false;
+    const lang = string(post.lang)?.toLowerCase();
+    return !(lang && isAllowedLang(lang));
+  };
+
+  // When a tweet needs both full-text expansion AND translation, a single
+  // FxTwitter `/status/:id/:target` call supplies both full raw_text and
+  // translation in one round-trip.
+  const applyFullText = (fxTweet: Json) => {
+    let current: Json | null = fxTweet;
+    const seen = new Set<string>();
+    while (current) {
+      const currentId = string(current.id);
+      if (!currentId || seen.has(currentId)) break;
+      seen.add(currentId);
+      const target = postMap.get(currentId);
+      const raw = object(current.raw_text) ? string(current.raw_text.text) : null;
+      const text = raw ?? string(current.text);
+      if (target && needsFullText(target) && text && text.length > (twitterText(target)?.length ?? 0)) {
+        target.full_text = text;
+      }
+      if (target && object(current.community_note) && !object(target.community_note)) {
+        target.community_note = current.community_note;
+      }
+      if (target && object(current.poll) && !object(target.poll)) {
+        target.poll = current.poll;
+      }
+      current = object(current.quote) ? current.quote : null;
+    }
+  };
+
+  // Run expansion first on posts that don't need translation (so quotes embedded
+  // in an outer FxTwitter payload don't trigger redundant lookups), while posts
+  // needing translation expand & translate in a single pass.
+  for (const { id, tweet: post } of allPosts) {
+    if (!needsFullText(post) || needsTranslate(post)) continue;
+    try {
+      const response = await input.net(`https://api.fxtwitter.com/status/${id}`, {
+        headers: { accept: "application/json", "user-agent": browserUserAgent() },
+      }, 1);
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        continue;
+      }
+      const payload: unknown = await response.json();
+      if (!object(payload) || payload.code !== 200 || !object(payload.tweet) || string(payload.tweet.id) !== id) {
+        continue;
+      }
+      applyFullText(payload.tweet);
+    } catch {
+      // A text enrichment outage must not discard a valid syndication result.
+    }
+  }
+
+  await Promise.all(allPosts.map(({ id, tweet: post }) => translateTwitterText(input, post, id, applyFullText)));
+}
+
+async function translateTwitterText(
+  input: ResolveContext,
+  tweet: Json,
+  id: string,
+  onFxTweet?: (fxTweet: Json) => void,
+): Promise<void> {
   const languages = input.languages;
   if (!languages?.length || !twitterText(tweet)) return;
   const lang = string(tweet.lang)?.toLowerCase();
@@ -172,10 +255,14 @@ async function translateTwitterText(input: ResolveContext, tweet: Json, id: stri
       const response = await input.net(`https://api.fxtwitter.com/status/${id}/${target}`, {
         headers: { accept: "application/json", "user-agent": browserUserAgent() },
       }, 1);
-      if (!response.ok) continue;
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        continue;
+      }
       const payload: unknown = await response.json();
       if (!object(payload) || payload.code !== 200 || !object(payload.tweet) || string(payload.tweet.id) !== id) continue;
       const post = payload.tweet;
+      onFxTweet?.(post);
       const translation = object(post.translation) ? post.translation : null;
       const source = (string(post.lang) ?? string(translation?.source_lang))?.toLowerCase();
       // The richer lookup may identify a language omitted by syndication.
@@ -193,47 +280,6 @@ async function translateTwitterText(input: ResolveContext, tweet: Json, id: stri
       return;
     } catch {
       // Translation is optional; a failed lookup must not lose the post.
-    }
-  }
-}
-
-async function expandTwitterText(net: Net, tweet: Json, rootId: string): Promise<void> {
-  const posts = new Map(twitterTweets(tweet, rootId, true).map(({ id, tweet: post }) => [id, post]));
-  for (const [id, post] of posts) {
-    if (!needsFullText(post)) {
-      continue;
-    }
-    try {
-      // FxTwitter's public v1 API includes full note text and embedded quotes.
-      // Keep media and other metadata from X, and don't retry an optional lookup.
-      const response = await net(`https://api.fxtwitter.com/status/${id}`, {
-        headers: { accept: "application/json", "user-agent": browserUserAgent() },
-      }, 1);
-      if (!response.ok) {
-        continue;
-      }
-      const payload: unknown = await response.json();
-      if (!object(payload) || payload.code !== 200 || !object(payload.tweet) || string(payload.tweet.id) !== id) {
-        continue;
-      }
-      let current: Json | null = payload.tweet;
-      const seen = new Set<string>();
-      while (current) {
-        const currentId = string(current.id);
-        if (!currentId || seen.has(currentId)) {
-          break;
-        }
-        seen.add(currentId);
-        const target = posts.get(currentId);
-        const raw = object(current.raw_text) ? string(current.raw_text.text) : null;
-        const text = raw ?? string(current.text);
-        if (target && needsFullText(target) && text && text.length > (twitterText(target)?.length ?? 0)) {
-          target.full_text = text;
-        }
-        current = object(current.quote) ? current.quote : null;
-      }
-    } catch {
-      // A text enrichment outage must not discard a valid syndication result.
     }
   }
 }
@@ -316,15 +362,6 @@ function syndicationToken(id: string): string {
   return ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, "");
 }
 
-function isHttpUrl(value: string): boolean {
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
-  } catch {
-    return false;
-  }
-}
-
 function normalizeFxMedia(tweet: Json): Json[] {
   const media = object(tweet.media) ? tweet.media : null;
   if (!media) return [];
@@ -391,7 +428,112 @@ function normalizeFxTweet(tweet: Json): Json {
         }
       : undefined,
     mediaDetails: normalizeFxMedia(tweet),
+    ...(object(tweet.community_note) ? { community_note: tweet.community_note } : {}),
+    ...(object(tweet.poll) ? { poll: tweet.poll } : {}),
     ...(quote && string(quote.id) ? { quoted_tweet: normalizeFxTweet(quote) } : {}),
+  };
+}
+
+function parseCommunityNote(tweet: Json): TwitterCommunityNote | undefined {
+  // FxTwitter shape: { text, entities }
+  const fxNote = object(tweet.community_note) ? tweet.community_note : null;
+  if (fxNote) {
+    const text = string(fxNote.text);
+    if (text) {
+      const urls = extractNoteUrls(fxNote.entities);
+      return { text, ...(urls.length > 0 ? { urls } : {}) };
+    }
+  }
+  // X syndication shape: birdwatch_pivot.subtitle.text
+  const pivot = object(tweet.birdwatch_pivot) ? tweet.birdwatch_pivot : null;
+  const subtitle = pivot && object(pivot.subtitle) ? pivot.subtitle : null;
+  const text = subtitle ? string(subtitle.text) : pivot ? string(pivot.shorttitle) : null;
+  if (!text) return undefined;
+  const urls = extractNoteUrls(subtitle?.entities);
+  return { text, ...(urls.length > 0 ? { urls } : {}) };
+}
+
+function extractNoteUrls(value: unknown): string[] {
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (!object(node)) return;
+    for (const candidate of [node.url, node.expanded_url]) {
+      const raw = string(candidate);
+      if (raw && isHttpUrl(raw) && !seen.has(raw)) {
+        seen.add(raw);
+        urls.push(raw);
+      }
+    }
+    for (const key in node) {
+      if (key !== "url" && key !== "expanded_url") visit(node[key]);
+    }
+  };
+  visit(value);
+  return urls;
+}
+
+function parsePoll(tweet: Json): TwitterPoll | undefined {
+  // FxTwitter shape: { choices: [{ label, count, percentage }], total_votes, ended, ends_at }
+  const fxPoll = object(tweet.poll) ? tweet.poll : null;
+  if (fxPoll && Array.isArray(fxPoll.choices)) {
+    const choices: TwitterPollChoice[] = [];
+    for (const entry of fxPoll.choices.filter(object)) {
+      const label = string(entry.label);
+      const votes = count(entry.count);
+      const pct = number(entry.percentage);
+      if (!label || votes === undefined) continue;
+      choices.push({ label, count: votes, percentage: pct ?? 0 });
+    }
+    if (choices.length > 0) {
+      const totalVotes = count(fxPoll.total_votes) ?? choices.reduce((sum, choice) => sum + choice.count, 0);
+      const normalized = choices.map((choice) => ({
+        ...choice,
+        percentage: choice.percentage > 0 || totalVotes === 0
+          ? Math.round(choice.percentage * 10) / 10
+          : Math.round((choice.count / totalVotes) * 1000) / 10,
+      }));
+      const endsAt = isoFromDateString(fxPoll.ends_at ?? fxPoll.end_datetime);
+      return {
+        choices: normalized,
+        totalVotes,
+        ended: bool(fxPoll.ended) ?? (fxPoll.voting_status === "closed"),
+        ...(endsAt ? { endsAt } : {}),
+      };
+    }
+  }
+  // X syndication poll card shape: card.name starts with "poll"
+  const card = object(tweet.card) ? tweet.card : null;
+  const cardName = card ? string(card.name) : null;
+  if (!card || !cardName || !/^poll\d+choice/i.test(cardName)) return undefined;
+  const bindings = object(card.binding_values) ? card.binding_values : null;
+  if (!bindings) return undefined;
+  const rawChoices: Array<{ count: number; label: string }> = [];
+  for (let i = 1; i <= 4; i += 1) {
+    const labelObj = object(bindings[`choice${i}_label`]) ? bindings[`choice${i}_label`] : null;
+    const countObj = object(bindings[`choice${i}_count`]) ? bindings[`choice${i}_count`] : null;
+    const label = labelObj ? string((labelObj as Json).string_value) : null;
+    const votes = countObj ? count((countObj as Json).string_value) : undefined;
+    if (label) rawChoices.push({ label, count: votes ?? 0 });
+  }
+  if (rawChoices.length === 0) return undefined;
+  const totalVotes = rawChoices.reduce((sum, choice) => sum + choice.count, 0);
+  const finalObj = object(bindings.counts_are_final) ? bindings.counts_are_final : null;
+  const endsObj = object(bindings.end_datetime_utc) ? bindings.end_datetime_utc : null;
+  const endsAt = endsObj ? isoFromDateString((endsObj as Json).string_value) : undefined;
+  return {
+    choices: rawChoices.map((choice) => ({
+      label: choice.label,
+      count: choice.count,
+      percentage: totalVotes > 0 ? Math.round((choice.count / totalVotes) * 1000) / 10 : 0,
+    })),
+    totalVotes,
+    ended: finalObj ? bool((finalObj as Json).boolean_value) ?? false : false,
+    ...(endsAt ? { endsAt } : {}),
   };
 }
 
@@ -460,18 +602,18 @@ async function twitterFallback(net: Net, id: string): Promise<Json | null> {
   return null;
 }
 
-function twitterCandidates(entry: Json, id: string, index: number): TwitterCandidate[] {
+function twitterCandidates(entry: Json, id: string, index: number): SizedCandidate[] {
   const headers = { "user-agent": browserUserAgent() };
   const type = string(entry.type);
   if (type === "video" || type === "animated_gif") {
     return videoVariants(entry).map(({ bitrate, url }) => ({
-      bitrate,
+      quality: bitrate,
       item: { filename: filename(`twitter_${id}_${index}.mp4`), headers, id, kind: "video", mime: "video/mp4", platform: "twitter", url },
     }));
   }
   const photo = string(entry.media_url_https);
   return photo
-    ? [{ bitrate: 0, item: { filename: filename(`twitter_${id}_${index}.jpg`), headers, id, kind: "image", mime: "image/jpeg", platform: "twitter", url: photo.includes("?") ? photo : `${photo}?name=orig` } }]
+    ? [{ quality: 0, item: { filename: filename(`twitter_${id}_${index}.jpg`), headers, id, kind: "image", mime: "image/jpeg", platform: "twitter", url: photo.includes("?") ? photo : `${photo}?name=orig` } }]
     : [];
 }
 
@@ -526,83 +668,6 @@ function videoVariants(entry: Json): Array<{ bitrate: number; url: string }> {
     .sort((left, right) => right.bitrate - left.bitrate);
 }
 
-async function sizeLimitedItems(input: ResolveContext, groups: TwitterCandidate[][]): Promise<MediaItem[]> {
-  if (groups.length === 0 || input.tryMaxBytes === undefined) {
-    return groups.map((group) => group[0].item);
-  }
-  const sizes = new Map<string, Promise<number | null>>();
-  const size = (candidate: TwitterCandidate): Promise<number | null> => {
-    const existing = sizes.get(candidate.item.url);
-    if (existing) {
-      return existing;
-    }
-    const pending = contentLength(input.net, candidate.item);
-    sizes.set(candidate.item.url, pending);
-    return pending;
-  };
-
-  const highest = groups.map((group) => group[0]);
-  const highestSizes = await Promise.all(highest.map(size));
-  const highestTotal = knownTotal(highestSizes);
-  if (highestTotal !== null && highestTotal <= input.tryMaxBytes) {
-    return highest.map(({ item }) => item);
-  }
-
-  const sized = await Promise.all(
-    groups.map(async (group) =>
-      Promise.all(group.map(async (candidate) => ({ ...candidate, bytes: await size(candidate) }))),
-    ),
-  );
-  const fitting = bestFitting(sized, input.tryMaxBytes);
-  return (fitting ?? groups.map((group) => group.at(-1) as TwitterCandidate)).map(({ item }) => item);
-}
-
-function knownTotal(sizes: Array<number | null>): number | null {
-  return sizes.some((size) => size === null) ? null : sizes.reduce<number>((total, size) => total + (size ?? 0), 0);
-}
-
-function bestFitting(
-  groups: Array<Array<TwitterCandidate & { bytes: number | null }>>,
-  maxBytes: number,
-): TwitterCandidate[] | null {
-  let selections: Array<{ bytes: number; candidates: TwitterCandidate[]; quality: number }> = [
-    { bytes: 0, candidates: [], quality: 0 },
-  ];
-  for (const group of groups) {
-    selections = selections.flatMap((selection) =>
-      group.flatMap((candidate) => {
-        if (candidate.bytes === null || selection.bytes + candidate.bytes > maxBytes) {
-          return [];
-        }
-        return [{
-          bytes: selection.bytes + candidate.bytes,
-          candidates: [...selection.candidates, candidate],
-          quality: selection.quality + candidate.bitrate,
-        }];
-      }),
-    );
-    if (selections.length === 0) {
-      return null;
-    }
-  }
-  const best = selections.reduce((current, selection) => (selection.quality > current.quality ? selection : current));
-  return best.candidates;
-}
-
-async function contentLength(net: Net, item: MediaItem): Promise<number | null> {
-  try {
-    const response = await net(item.url, { headers: item.headers, method: "HEAD" }, 1);
-    const raw = response.ok ? response.headers.get("content-length") : null;
-    if (!raw || !/^\d+$/.test(raw)) {
-      return null;
-    }
-    const bytes = Number(raw);
-    return Number.isSafeInteger(bytes) ? bytes : null;
-  } catch {
-    return null;
-  }
-}
-
 export function tweetId(input: string): string | null {
   return asUrl(input).pathname.match(/\/status(?:es)?\/(\d+)/)?.[1] ?? null;
 }
@@ -619,11 +684,14 @@ async function twitterComments(input: ResolveContext, id: string, tweet: Json): 
     const cursors = new Set<string>();
     let cursor: string | null = null;
     const root = parentId === id;
-    while (true) {
+    for (let page = 0; page < MAX_CONVERSATION_PAGES; page += 1) {
       const url = new URL(`https://api.fxtwitter.com/2/conversation/${encodeURIComponent(parentId)}`);
       if (cursor) url.searchParams.set("cursor", cursor);
       const response = await input.net(url.href, { headers: { accept: "application/json", "user-agent": browserUserAgent() } }, 1);
-      if (!response.ok) throw new Error("Comment lookup failed");
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error("Comment lookup failed");
+      }
       const payload: unknown = await response.json();
       if (!object(payload) || payload.code !== 200 || (!Array.isArray(payload.replies) && !Array.isArray(payload.thread))) {
         throw new Error("Invalid comments");
@@ -665,10 +733,22 @@ async function twitterComments(input: ResolveContext, id: string, tweet: Json): 
   }
 
   // FxTwitter may return only a preview of a reply's subtree in the root conversation.
-  for (const reply of tree.authorReplies()) {
-    const replyCount = count(reply.value.replies);
-    if (replyCount !== undefined && replyCount <= tree.children(reply.id).length) continue;
-    await collectConversation(reply.id).catch(() => {});
+  const expanded = new Set<string>();
+  while (true) {
+    const batch: string[] = [];
+    for (const reply of tree.authorReplies()) {
+      if (expanded.has(reply.id)) continue;
+      const replyCount = count(reply.value.replies);
+      if (replyCount !== undefined && replyCount <= tree.children(reply.id).length) {
+        expanded.add(reply.id);
+        continue;
+      }
+      expanded.add(reply.id);
+      batch.push(reply.id);
+      if (batch.length >= CONVERSATION_SUBTREE_CONCURRENCY) break;
+    }
+    if (batch.length === 0) break;
+    await Promise.all(batch.map((replyId) => collectConversation(replyId).catch(() => {})));
   }
   return Promise.all(tree.select(limit).map(async ({ id, value }) => {
     await translateTwitterText(input, value, id);

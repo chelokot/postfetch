@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { assembleHls, isMasterPlaylist, parseMaster } from "../src/hls";
+import { assembleHls, cachePlaylistText, isMasterPlaylist, parseMaster } from "../src/hls";
 import { createNet } from "../src/internal";
 
 // A fetch stub that serves fixed bodies per URL prefix and honours Range requests
@@ -153,5 +153,53 @@ describe("assembleHls", () => {
     expect(bytes).toHaveLength(count);
     expect(bytes[0]).toBe(0);
     expect(bytes[count - 1]).toBe(count - 1);
+  });
+
+  test("coalesces contiguous media byte-range segments on the same URL into one HTTP request", async () => {
+    const ranges: string[] = [];
+    const data = Uint8Array.from({ length: 24 }, (_, i) => i + 1);
+    const playlist = [
+      "#EXTM3U",
+      '#EXT-X-MAP:URI="cmaf.mp4",BYTERANGE="4@0"',
+      ...Array.from({ length: 5 }, (_, i) => `#EXTINF:2\n#EXT-X-BYTERANGE:4@${(i + 1) * 4}\ncmaf.mp4`),
+    ].join("\n");
+    const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(".m3u8")) return new Response(playlist);
+      const range = new Headers(init?.headers).get("range")!;
+      ranges.push(range);
+      const match = range.match(/bytes=(\d+)-(\d+)/)!;
+      return new Response(new Uint8Array(data.subarray(Number(match[1]), Number(match[2]) + 1)));
+    }) as typeof globalThis.fetch;
+
+    const bytes = await assembleHls(createNet(fetch), "https://cdn.test/coalesce/playlist.m3u8", {});
+    expect([...bytes]).toEqual([...data]);
+    expect(ranges).toEqual(["bytes=0-3", "bytes=4-23"]);
+  });
+
+  test("backs off concurrency on burst 401/429 and reuses cached playlist text", async () => {
+    const playlistUrl = "https://cdn.test/aimd/playlist.m3u8";
+    const playlist = ["#EXTM3U", "#EXTINF:2", "s0.m4s", "#EXTINF:2", "s1.m4s", "#EXTINF:2", "s2.m4s", "#EXTINF:2", "s3.m4s"].join("\n");
+    let playlistRequests = 0;
+    let burstTriggered = false;
+    const fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === playlistUrl) {
+        playlistRequests += 1;
+        return new Response(playlist);
+      }
+      if (!burstTriggered && url.endsWith("s1.m4s")) {
+        burstTriggered = true;
+        return new Response("burst", { status: 401 });
+      }
+      const idx = Number(url.match(/s(\d)\.m4s/)?.[1] ?? 0);
+      return new Response(Uint8Array.of(idx + 10));
+    }) as typeof globalThis.fetch;
+
+    cachePlaylistText(fetch, playlistUrl, playlist);
+    const bytes = await assembleHls(createNet(fetch), playlistUrl, {}, { baseFetch: fetch, concurrency: 4 });
+    expect([...bytes]).toEqual([10, 11, 12, 13]);
+    expect(playlistRequests).toBe(0);
+    expect(burstTriggered).toBe(true);
   });
 });
